@@ -7,6 +7,8 @@
 #   2. topologySpreadPolicy appears outside the TLS section
 #   3. opensearch-rd cozyrds labels the tenant CA and no server certificate
 
+load test_helper
+
 REPO_ROOT="$(cd "$(dirname "${BATS_TEST_FILENAME:-$0}")/.." && pwd)"
 README="$REPO_ROOT/packages/apps/opensearch/README.md"
 COZYRDS="$REPO_ROOT/packages/system/opensearch-rd/cozyrds/opensearch.yaml"
@@ -44,8 +46,7 @@ COZYRDS="$REPO_ROOT/packages/system/opensearch-rd/cozyrds/opensearch.yaml"
   # The key-free trust anchor the CA-extraction controller publishes, selected by
   # label rather than by name. This entry is the whole tenant read path: it drives the
   # lineage webhook's tenantresource verdict, and the tenant reads the projection
-  # through core.cozystack.io/tenantsecrets, which the base tenant roles grant. The
-  # chart Role grants no name for it — tests/dashboard-resourcemap_test.yaml pins that.
+  # through core.cozystack.io/tenantsecrets, which the base tenant roles grant.
   grep -q "internal.cozystack.io/tenant-ca" "$COZYRDS"
 }
 

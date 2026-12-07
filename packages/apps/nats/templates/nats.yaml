@@ -26,8 +26,22 @@
   {{- range $username, $password := $passwords }}
     {{- $users = append $users (dict "user" $username "password" $password) }}
   {{- end }}
-  {{- $merge = mergeOverwrite $merge (dict "accounts" (dict "A" (dict "users" $users))) }}
+  {{- $account := dict "users" $users }}
+  {{- $existingAccount := get ($merge.accounts | default dict) "A" | default dict }}
+  {{- /* nats-server matches config keys case-insensitively, so JetStream in any case is an explicit setting. */}}
+  {{- $accountSetsJetStream := false }}
+  {{- range $key, $_ := $existingAccount }}
+    {{- if eq (lower $key) "jetstream" }}
+      {{- $accountSetsJetStream = true }}
+    {{- end }}
+  {{- end }}
+  {{- if and .Values.jetstream.enabled (not $accountSetsJetStream) }}
+    {{- $_ := set $account "jetstream" true }}
+  {{- end }}
+  {{- $merge = mergeOverwrite $merge (dict "accounts" (dict "A" $account)) }}
 {{- end }}
+
+{{- include "nats.assertPlainConfig" (list "config.merge" $merge) }}
 
 {{- if .Values.users }}
 apiVersion: v1
@@ -78,9 +92,9 @@ spec:
       config:
         {{- with $merge }}
         merge:
-          {{- toYaml . | nindent 10 }}
+          {{- include "cozy-lib.yaml.toYaml" (list . "config.merge") | nindent 10 }}
         {{- end }}
-        {{- with .Values.config.resolver }}
+        {{- with include "nats.resolver" (.Values.config.resolver | default dict) | fromJson }}
         resolver:
           {{- toYaml . | nindent 10 }}
         {{- end }}
@@ -93,11 +107,11 @@ spec:
         cluster:
           enabled: true
           routeURLs:
-            k8sClusterDomain: {{ $clusterDomain }}
+            k8sClusterDomain: {{ $clusterDomain | quote }}
             {{- if $tlsEnabled }}
             useFQDN: true
             {{- end }}
-          replicas: {{ .Values.replicas }}
+          replicas: {{ int .Values.replicas }}
           {{- if $tlsEnabled }}
           tls:
             enabled: true
@@ -111,9 +125,9 @@ spec:
             enabled: {{ .Values.jetstream.enabled }}
             pvc:
               enabled: true
-              size: {{ .Values.jetstream.size }}
+              size: {{ .Values.jetstream.size | toJson }}
               {{- with .Values.storageClass }}
-              storageClassName: {{ . }}
+              storageClassName: {{ . | quote }}
               {{- end }}
       {{- if .Values.external }}
       service:

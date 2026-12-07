@@ -18,6 +18,7 @@ package tenantquota
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,6 +53,17 @@ const (
 	// whenever it is below the chart quota, without the controller fighting Flux
 	// over the chart-owned object.
 	allocatedQuotaName = "tenant-quota-allocated"
+	// chartLimitRangeName is the LimitRange the tenant chart renders next to
+	// chartQuotaName, giving containers default requests and limits. The chart
+	// renders both only for a tenant that declares resourceQuotas.
+	chartLimitRangeName = "tenant-range-limits"
+	// allocatedLimitRangeName is the controller-owned copy of the pool root's
+	// chart LimitRange, written into every unbounded pool member. Those members
+	// render no chart LimitRange, yet carry an allocated quota; without
+	// container defaults, any pod omitting a limit the quota bounds is rejected
+	// at admission. A distinct name keeps the copy from colliding with the
+	// chart-owned object if the member later declares its own quota.
+	allocatedLimitRangeName = "tenant-range-limits-allocated"
 	// managedByLabel marks the controller-owned ResourceQuotas so they can be
 	// listed and garbage-collected.
 	managedByLabel = "quota.cozystack.io/managed-by"
@@ -101,7 +113,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result
 
 	pools := ComputePools(tenants)
 
+	// desired merges, per namespace, what each pool it draws from enforces.
 	desired := map[string]corev1.ResourceList{}
+	// limitRangeSources maps each pool member that draws a compute limit from
+	// an ancestor to the pool roots whose chart LimitRanges it must inherit.
+	limitRangeSources := map[string][]string{}
 	for _, p := range pools {
 		if over := p.Overcommitted(); len(over) > 0 {
 			logger.Info("tenant quota pool is overcommitted by sub-tenant carve-outs", "pool", p.Root, "overcommit", over)
@@ -116,10 +132,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result
 			Root:      p.Root,
 			Available: ScaleResourceList(p.Available, r.bufferPercent()),
 			Members:   p.Members,
+			members:   p.members,
 		}
 		for _, ns := range p.Members {
 			if existing[ns] {
-				desired[ns] = buffered.EnforcedHard(ns, usedByNS)
+				hard := buffered.EnforcedHard(ns, usedByNS)
+				if desired[ns] == nil {
+					desired[ns] = corev1.ResourceList{}
+				}
+				for name, qty := range hard {
+					desired[ns][name] = qty
+				}
+				if ns != p.Root && boundsComputeLimits(hard) {
+					limitRangeSources[ns] = append(limitRangeSources[ns], p.Root)
+				}
 			}
 		}
 	}
@@ -132,6 +158,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result
 	}
 	if err := r.gcAllocatedQuotas(ctx, desired); err != nil {
 		logger.Error(err, "failed to garbage-collect stale allocated quotas")
+	}
+
+	written := map[string]bool{}
+	for ns, roots := range limitRangeSources {
+		ok, err := r.upsertAllocatedLimitRange(ctx, ns, roots)
+		if err != nil {
+			logger.Error(err, "failed to apply allocated limit range", "namespace", ns, "poolRoots", roots)
+		}
+		// Keep the existing copy on a transient error rather than dropping the
+		// defaults the namespace's pods rely on.
+		if ok || err != nil {
+			written[ns] = true
+		}
+	}
+	if err := r.gcAllocatedLimitRanges(ctx, written); err != nil {
+		logger.Error(err, "failed to garbage-collect stale allocated limit ranges")
 	}
 
 	return ctrl.Result{RequeueAfter: resyncInterval}, nil
@@ -224,6 +266,60 @@ func (r *Reconciler) gcAllocatedQuotas(ctx context.Context, desired map[string]c
 	return nil
 }
 
+// upsertAllocatedLimitRange copies the chart LimitRanges of the pool roots a
+// member namespace draws compute limits from into one LimitRange there. It
+// reports false, without error, when no root has a chart LimitRange to copy.
+func (r *Reconciler) upsertAllocatedLimitRange(ctx context.Context, namespace string, poolRoots []string) (bool, error) {
+	// The LimitRanger applies a later item's default over an earlier one, so
+	// the nearest root, which has the longest namespace name, goes last.
+	slices.SortFunc(poolRoots, func(a, b string) int { return len(a) - len(b) })
+	var limits []corev1.LimitRangeItem
+	for _, root := range poolRoots {
+		source := &corev1.LimitRange{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: root, Name: chartLimitRangeName}, source); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, err
+		}
+		limits = append(limits, source.Spec.DeepCopy().Limits...)
+	}
+	if limits == nil {
+		return false, nil
+	}
+	lr := &corev1.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: allocatedLimitRangeName, Namespace: namespace}}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, lr, func() error {
+		if lr.Labels == nil {
+			lr.Labels = map[string]string{}
+		}
+		lr.Labels[managedByLabel] = managedByValue
+		lr.Labels["internal.cozystack.io/managed-by-cozystack"] = ""
+		lr.Spec = corev1.LimitRangeSpec{Limits: limits}
+		return nil
+	})
+	return err == nil, err
+}
+
+// gcAllocatedLimitRanges deletes controller-owned LimitRanges in namespaces
+// that are no longer unbounded pool members (e.g. the tenant gained its own
+// quota and now renders the chart LimitRange, or was deleted).
+func (r *Reconciler) gcAllocatedLimitRanges(ctx context.Context, keep map[string]bool) error {
+	managed := &corev1.LimitRangeList{}
+	if err := r.List(ctx, managed, client.MatchingLabels{managedByLabel: managedByValue}); err != nil {
+		return err
+	}
+	for i := range managed.Items {
+		m := &managed.Items[i]
+		if keep[m.Namespace] {
+			continue
+		}
+		if err := r.Delete(ctx, m); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Reconciler) recordOvercommit(ctx context.Context, rootNamespace string, over corev1.ResourceList) {
 	if r.Recorder == nil {
 		return
@@ -237,8 +333,8 @@ func (r *Reconciler) recordOvercommit(ctx context.Context, rootNamespace string,
 }
 
 // SetupWithManager wires the controller. Every relevant change (a tenant
-// HelmRelease, a namespace, or a tenant ResourceQuota whose usage moved)
-// coalesces into one full-tree sweep.
+// HelmRelease, a namespace, a tenant ResourceQuota whose usage moved, or a
+// tenant LimitRange) coalesces into one full-tree sweep.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	toSweep := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{sweepKey}
@@ -249,11 +345,15 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	tenantQuotas := predicate.NewPredicateFuncs(func(o client.Object) bool {
 		return o.GetName() == chartQuotaName || o.GetName() == allocatedQuotaName
 	})
+	tenantLimitRanges := predicate.NewPredicateFuncs(func(o client.Object) bool {
+		return o.GetName() == chartLimitRangeName || o.GetName() == allocatedLimitRangeName
+	})
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("tenantquota-controller").
 		Watches(&helmv2.HelmRelease{}, toSweep, builder.WithPredicates(tenantReleases)).
 		Watches(&corev1.Namespace{}, toSweep).
 		Watches(&corev1.ResourceQuota{}, toSweep, builder.WithPredicates(tenantQuotas)).
+		Watches(&corev1.LimitRange{}, toSweep, builder.WithPredicates(tenantLimitRanges)).
 		Complete(r)
 }
 
@@ -269,6 +369,19 @@ func ownedNamespace(hrNamespace, appName string) string {
 	default:
 		return hrNamespace + "-" + appName
 	}
+}
+
+// boundsComputeLimits reports whether a quota bounds limits.cpu or
+// limits.memory, the only case in which admission rejects a container that
+// omits a limit. The chart's LimitRange defaults only the resources the root's
+// quota bounds, but a root created by an older chart may still carry one
+// rendered under any non-empty resourceQuotas, compute or not; copying it to a
+// member whose quota bounds no compute limit would impose default limits the
+// quota never asked for.
+func boundsComputeLimits(hard corev1.ResourceList) bool {
+	_, cpu := hard[corev1.ResourceLimitsCPU]
+	_, memory := hard[corev1.ResourceLimitsMemory]
+	return cpu || memory
 }
 
 // maxResourceList returns the per-resource maximum of a and b.

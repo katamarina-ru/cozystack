@@ -36,7 +36,7 @@ func TestNameCapComesFromTheShippedSchema(t *testing.T) {
 		cap                      int
 		explains                 string
 	}{
-		{"Kubernetes", "kubernetes-", "../../../../packages/system/kubernetes-rd/cozyrds/kubernetes.yaml", 32, "md0"},
+		{"Kubernetes", "kubernetes-", "../../../../packages/system/kubernetes-rd/cozyrds/kubernetes.yaml", 32, "kubernetes-nodes-<name>-<pool>"},
 		{"Kafka", "kafka-", "../../../../packages/system/kafka-rd/cozyrds/kafka.yaml", 44, "KRaft"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
@@ -236,7 +236,7 @@ func withDeclaredMaxLength(t *testing.T, raw string, maxLen int) string {
 // exercise the wiring in NewREST rather than a hand-set field.
 func newTestREST(t *testing.T, kind, prefix, openAPISchema string) *REST {
 	t.Helper()
-	return NewREST(nil, nil, &config.Resource{
+	return NewREST(nil, nil, nil, &config.Resource{
 		Application: config.ApplicationConfig{
 			Kind:          kind,
 			Singular:      strings.ToLower(kind),

@@ -65,7 +65,7 @@ gpu-operator:
         value: cdi.k8s.io/
 {{- end }}
 
-{{- if and .Values.addons.gpuOperator.enabled .Values._namespace.etcd }}
+{{- if .Values.addons.gpuOperator.enabled }}
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
@@ -100,7 +100,7 @@ spec:
   {{- $merged := mergeOverwrite (default (dict) $defaults) $overrides }}
   {{- if $merged }}
   values:
-    {{- toYaml $merged | nindent 4 }}
+    {{- include "cozy-lib.yaml.toYaml" (list $merged "addons.gpuOperator.valuesOverride") | nindent 4 }}
   {{- end }}
 
   dependsOn:

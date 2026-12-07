@@ -4,8 +4,26 @@ export NAMESPACE=cozy-$(NAME)
 include ../../../hack/common-envs.mk
 include ../../../hack/package.mk
 
-LINSTOR_VERSION ?= 1.33.3
-LINSTOR_CSI_VERSION ?= v1.11.2
+LINSTOR_VERSION ?= 1.35.3
+# The golden-image clone guard in packages/apps/vm-disk/templates/dv.yaml
+# reads allowRemoteVolumeAccess and layerList the way this release does and
+# has to be re-checked against the new one.
+LINSTOR_CSI_VERSION ?= v1.13.2
+
+# blockstor's CRDs are copied unmodified from the release its images are pinned
+# to, so the schema and the binaries that read it always come from one tag.
+# Bump the three blockstor image tags in values.yaml first, then run this.
+BLOCKSTOR_VERSION ?= $(shell yq e '.blockstorController.image.tag' values.yaml | cut -d@ -f1)
+
+update-blockstor-crds:
+	tmpdir=$$(mktemp -d) && \
+	{ curl --fail --silent --show-error --location -o "$$tmpdir/source.tar.gz" \
+		"https://github.com/cozystack/blockstor/archive/refs/tags/v$(BLOCKSTOR_VERSION).tar.gz" && \
+		mkdir "$$tmpdir/src" && tar -xzf "$$tmpdir/source.tar.gz" --strip-components=1 -C "$$tmpdir/src" && \
+		ls "$$tmpdir"/src/config/crd/bases/blockstor.org_*.yaml >/dev/null || { rm -rf "$$tmpdir"; exit 1; }; } && \
+	rm -f definitions/blockstor.org_*.yaml && \
+	cp "$$tmpdir"/src/config/crd/bases/blockstor.org_*.yaml definitions/ && \
+	rm -rf "$$tmpdir"
 
 test:
 	helm unittest .

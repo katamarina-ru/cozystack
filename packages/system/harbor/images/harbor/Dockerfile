@@ -26,6 +26,7 @@ ARG SWAGGER_VERSION=v0.33.1
 # Every Go stage uses this golang image; the source stage checks it against
 # upstream's GOBUILDIMAGE.
 FROM --platform=$BUILDPLATFORM golang:1.25.9@sha256:8a7adc288b77e9b787cd2695029eb54d10ae80571b21d44fed68d067ad0a9c96 AS source
+ARG GOPROXY
 ARG VERSION
 ARG COMMIT
 ARG DISTRIBUTION_VERSION
@@ -54,6 +55,7 @@ RUN printf 'VERSION_TAG: %s\nREGISTRY_VERSION: %s\nTRIVY_VERSION: %s\nTRIVY_ADAP
       "${VERSION}" "${REGISTRY_VERSION}" "${TRIVY_VERSION}" "${TRIVY_ADAPTER_VERSION}" > make/photon/prepare/versions
 
 FROM --platform=$BUILDPLATFORM golang:1.25.9@sha256:8a7adc288b77e9b787cd2695029eb54d10ae80571b21d44fed68d067ad0a9c96 AS core-bin
+ARG GOPROXY
 ARG VERSION
 ARG COMMIT
 ARG TARGETOS
@@ -66,6 +68,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
       -o /out/harbor_core
 
 FROM --platform=$BUILDPLATFORM golang:1.25.9@sha256:8a7adc288b77e9b787cd2695029eb54d10ae80571b21d44fed68d067ad0a9c96 AS jobservice-bin
+ARG GOPROXY
 ARG TARGETOS
 ARG TARGETARCH
 COPY --from=source /harbor/src /harbor/src
@@ -74,6 +77,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -buildvcs=false -o /out/harbor_jobservice
 
 FROM --platform=$BUILDPLATFORM golang:1.25.9@sha256:8a7adc288b77e9b787cd2695029eb54d10ae80571b21d44fed68d067ad0a9c96 AS registryctl-bin
+ARG GOPROXY
 ARG TARGETOS
 ARG TARGETARCH
 COPY --from=source /harbor/src /harbor/src
@@ -82,6 +86,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -buildvcs=false -o /out/harbor_registryctl
 
 FROM --platform=$BUILDPLATFORM golang:1.25.9@sha256:8a7adc288b77e9b787cd2695029eb54d10ae80571b21d44fed68d067ad0a9c96 AS exporter-bin
+ARG GOPROXY
 ARG VERSION
 ARG COMMIT
 ARG TARGETOS
@@ -96,6 +101,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 # Harbor's fork of distribution predates Go modules: it builds in GOPATH mode
 # against its vendor/ tree, as upstream's make/photon/registry/Dockerfile.binary.
 FROM --platform=$BUILDPLATFORM golang:1.25.9@sha256:8a7adc288b77e9b787cd2695029eb54d10ae80571b21d44fed68d067ad0a9c96 AS registry-bin
+ARG GOPROXY
 ARG DISTRIBUTION_VERSION
 ARG DISTRIBUTION_COMMIT
 ARG TARGETOS
@@ -110,6 +116,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
       -o /out/registry ./cmd/registry
 
 FROM --platform=$BUILDPLATFORM golang:1.25.9@sha256:8a7adc288b77e9b787cd2695029eb54d10ae80571b21d44fed68d067ad0a9c96 AS trivy-bin
+ARG GOPROXY
 ARG TRIVY_ADAPTER_VERSION
 ARG TRIVY_ADAPTER_COMMIT
 ARG TRIVY_VERSION
@@ -130,7 +137,7 @@ RUN case "${TARGETARCH}" in \
     && echo "${sum}  /tmp/trivy.tgz" | sha256sum -c - \
     && tar -xzf /tmp/trivy.tgz -C /out trivy
 
-FROM goharbor/photon:5.0@sha256:0e06d58615400bf2a3fe7da1175b889e2827969e3ac42e1c4010010770e6a712 AS harbor-base
+FROM goharbor/photon:5.0@sha256:f7b2f6cd0ecc44a7e3123e4fff700b64d864b147af52c77a35b78d144bd30fa3 AS harbor-base
 RUN tdnf install -y tzdata shadow >> /dev/null \
     && tdnf clean all \
     && groupadd -r -g 10000 harbor && useradd --no-log-init -r -m -g 10000 -u 10000 harbor \
@@ -178,7 +185,7 @@ USER harbor
 VOLUME ["/var/lib/registry"]
 ENTRYPOINT ["/home/harbor/start.sh"]
 
-FROM goharbor/photon:5.0@sha256:0e06d58615400bf2a3fe7da1175b889e2827969e3ac42e1c4010010770e6a712 AS trivy-adapter-photon
+FROM goharbor/photon:5.0@sha256:f7b2f6cd0ecc44a7e3123e4fff700b64d864b147af52c77a35b78d144bd30fa3 AS trivy-adapter-photon
 ARG TRIVY_VERSION
 RUN tdnf install -y rpm shadow >> /dev/null \
     && tdnf clean all \
@@ -191,7 +198,7 @@ ENV TRIVY_VERSION=${TRIVY_VERSION}
 USER scanner
 ENTRYPOINT ["/home/scanner/entrypoint.sh"]
 
-FROM goharbor/photon:5.0@sha256:0e06d58615400bf2a3fe7da1175b889e2827969e3ac42e1c4010010770e6a712 AS nginx-photon
+FROM goharbor/photon:5.0@sha256:f7b2f6cd0ecc44a7e3123e4fff700b64d864b147af52c77a35b78d144bd30fa3 AS nginx-photon
 RUN tdnf install -y nginx shadow >> /dev/null \
     && tdnf clean all \
     && groupmod -g 10000 nginx && usermod -g 10000 -u 10000 -d /home/nginx -s /bin/bash nginx \

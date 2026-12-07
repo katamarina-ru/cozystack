@@ -1,30 +1,4 @@
-{{- /*
-  Talos -> Kubernetes support matrix. Each Talos minor release supports a
-  bounded window of Kubernetes minor versions; running a kubelet outside
-  that window produces a silently broken Talos+kubelet combination that
-  HelmRelease cannot detect. Fail the chart render instead, so the operator
-  sees the mismatch in Flux/dashboards before workers roll over.
-
-  Upstream declares the window per Talos *minor* release, and patch releases
-  never move it, so the lookup key is the minor derived from talos.version.
-  Keying on the full patch version would silently disable this guard on every
-  patch bump — exactly the mismatch it exists to catch.
-
-  The matrix only fires for Talos minors it knows about; operators who
-  override talos.version to something outside this list take responsibility
-  for compatibility themselves (extend the dict or upstream a PR).
-  Source: https://docs.siderolabs.com/talos/v1.13/getting-started/support-matrix
-*/}}
-{{- $talosK8sSupportMatrix := dict
-      "v1.13" (list "v1.31" "v1.32" "v1.33" "v1.34" "v1.35" "v1.36")
-}}
-{{- $talosMinor := regexFind "^v[0-9]+\\.[0-9]+" .Values.talos.version }}
-{{- with index $talosK8sSupportMatrix $talosMinor }}
-{{-   if not (has $.Values.version .) }}
-{{-     fail (printf "Kubernetes %s is not supported by Talos %s. Supported versions: %v. Bump tenant 'version' or set talos.version explicitly." $.Values.version $.Values.talos.version .) }}
-{{-   end }}
-{{- end }}
-{{- $etcd := .Values._namespace.etcd }}
+{{- $sharedDataStore := include "kubernetes.etcd.sharedDataStore" . }}
 {{- /* Substrate selects the infrastructure half of the cluster. The control
        plane is Kamaji either way, so this changes exactly one object — the
        one Cluster.infrastructureRef points at — plus the two tenant addons
@@ -35,6 +9,28 @@
 {{- fail (printf "substrate %q is not supported; use \"kubevirt\" or \"proxmox\"" $substrate) }}
 {{- end }}
 {{- $isProxmox := eq $substrate "proxmox" }}
+{{- $vpc := include "kubernetes.vpc" . }}
+{{- if $vpc }}
+{{- if not (.Capabilities.APIVersions.Has "sdn.cozystack.io/v1alpha1/VPC") }}
+{{- fail "network.name names a cozyplane VPC, but the cluster does not serve sdn.cozystack.io: the cozyplane networking variant is required" }}
+{{- end }}
+{{- if $isProxmox }}
+{{- fail "network.name applies to kubevirt workers, which are pods; substrate proxmox workers are not" }}
+{{- end }}
+{{- if $sharedDataStore }}
+{{- fail (printf "network.name puts the control plane inside a VPC, which cannot reach the shared DataStore %q this cluster runs on; only a cluster with its own etcd can run in a VPC" $sharedDataStore) }}
+{{- end }}
+{{- end }}
+{{- /* etcd-operator stamps the VPC annotation only on members it creates and
+       never re-stamps a running one, so a cluster moved into or out of a VPC
+       would leave its etcd behind. Compared against the live control plane;
+       inert where there is no cluster to read. */}}
+{{- with lookup "controlplane.cluster.x-k8s.io/v1alpha1" "KamajiControlPlane" .Release.Namespace .Release.Name }}
+{{- $liveVPC := dig "spec" "deployment" "podAdditionalMetadata" "annotations" "sdn.cozystack.io/vpc" "" . }}
+{{- if ne $liveVPC $vpc }}
+{{- fail (printf "network.name can only be set when the cluster is created: the running control plane is in VPC %q and this render would move it to %q" $liveVPC $vpc) }}
+{{- end }}
+{{- end }}
 {{- if $isProxmox }}
 {{- /* capmox assigns static addresses from an InClusterIPPool it builds out of
        these fields and has no DHCP mode, so an unset pool is not a default —
@@ -53,58 +49,30 @@
 {{- end }}
 {{- include "kubernetes.assertSubstrateUnchanged" . }}
 {{- $infraKind := ternary "ProxmoxCluster" "KubevirtCluster" $isProxmox }}
-{{- /*
-  When $etcd is empty, the parent Tenant application has not populated
-  _namespace.etcd in cozystack-values yet - either the operator forgot to
-  set etcd: true on an ancestor Tenant, or the Tenant HelmRelease is still
-  reconciling. Either way, rendering a KamajiControlPlane with an empty
-  dataStoreName would be rejected by Kamaji's admission webhook and the
-  HelmRelease would fail to install, triggering remediation. Instead, emit
-  a single ConfigMap as a user-visible status beacon and skip the rest so
-  flux marks the HelmRelease Ready and retries its 5m reconcile loop until
-  the Tenant chart catches up.
-*/}}
 {{- /* Worker node pools (KubevirtMachineTemplate, MachineDeployment,
        MachineHealthCheck, worker WorkloadMonitor) and the Talos
-       reconcile Job that produces each pool's TalosConfigTemplate now
-       live in the separate `kubernetes-nodes` chart (one HelmRelease
-       per pool). This chart renders the control plane only. The
-       reconcile Job in the kubernetes-nodes release still re-patches
-       this KamajiControlPlane's apiserver-Service ClusterIP-SAN and
-       owns each TalosConfigTemplate via an ownerReference to this KCP,
-       so garbage collection on control-plane uninstall is unchanged. */}}
+       reconcile Job that produces each pool's TalosConfigTemplate are
+       rendered by the `kubernetes-nodes` chart (one HelmRelease per
+       pool). This chart renders the control plane only. The reconcile
+       Job in the kubernetes-nodes release re-patches this
+       KamajiControlPlane's apiserver-Service ClusterIP-SAN and owns
+       each TalosConfigTemplate via an ownerReference to this KCP, so
+       uninstalling the control plane garbage-collects them. */}}
 {{- /*
   Cluster pod/service CIDRs MUST match between the CAPI Cluster
   spec.clusterNetwork below and the Talos worker machineconfig's
   cluster.network — Talos surfaces overlaps against the host pod CIDR
   as a diagnostic at boot, and divergence between CAPI and Talos would
-  manifest as silently broken kube-proxy / Cilium routing. Keep them
-  in one place here.
+  manifest as silently broken kube-proxy / Cilium routing. The worker
+  side is a copy of these two literals in
+  packages/apps/kubernetes-nodes/templates/_talosconfigtemplate.tpl, and
+  templates/helmreleases/coredns.yaml pins the DNS Service IP inside the
+  service CIDR, so a change here is a change in all three places.
 */}}
 {{- $podCIDR := "10.243.0.0/16" }}
 {{- $serviceCIDR := "10.95.0.0/16" }}
 {{- $ingress := .Values._namespace.ingress }}
-{{- if not $etcd }}
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ .Release.Name }}-awaiting-etcd
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: kubernetes
-    app.kubernetes.io/instance: {{ .Release.Name }}
-data:
-  status: "awaiting-etcd"
-  message: |
-    No DataStore is available for this tenant Kubernetes cluster. The parent
-    Tenant application has not populated _namespace.etcd. Set spec.etcd: true
-    on an ancestor Tenant (usually tenant-root) and wait for its HelmRelease
-    to reconcile - this HelmRelease will pick up the DataStore on its next
-    5m reconcile loop and provision the cluster.
-{{- else }}
-{{- /* Phase 2 worker-pool adoption guard. Worker pools now live in per-pool
+{{- /* Worker-pool adoption guard. Worker pools live in per-pool
        kubernetes-nodes releases; the platform migration adopts each pre-split
        pool's live objects onto its child release (re-annotating
        meta.helm.sh/release-name, pinning helm.sh/resource-policy=keep) as a
@@ -143,15 +111,7 @@ data:
        where lookup returns nil) that never prunes live objects: skip there.
        Discriminate on the adoption annotation, never on mere existence: the
        MachineDeployment always exists at render time, so an existence-only
-       guard would deadlock the routine upgrade (see helmreleases/ouroboros.yaml).
-
-       Scope: this guard lives in the etcd-present branch (the else of
-       `if not $etcd`), so it does NOT run during the awaiting-etcd window,
-       where the chart renders only the status beacon above. An owned+unpinned
-       MD is therefore not refused in that transient window. This is a
-       pre-existing narrow exposure, not introduced by the split (the pre-split
-       chart also rendered pools only in this same else branch), and it closes
-       as soon as etcd resolves and a real control-plane upgrade re-renders. */}}
+       guard would deadlock the routine upgrade (see helmreleases/ouroboros.yaml). */}}
 {{- if .Release.IsUpgrade }}
 {{-   if lookup "v1" "Namespace" "" .Release.Namespace }}
 {{-     $unadopted := list }}
@@ -218,6 +178,18 @@ data:
 {{-   end }}
 {{-   if not (has $mountName $userVolumeNames) }}
 {{-     fail (printf "controlPlane.apiServer.extraVolumeMounts: mount %q references no volume declared in controlPlane.apiServer.extraVolumes — the chart-managed talos volumes cannot be mounted" $mountName) }}
+{{-   end }}
+{{-   range $field, $_ := $mount }}
+{{-     if not (has $field (list "name" "mountPath" "mountPropagation" "readOnly" "recursiveReadOnly" "subPath" "subPathExpr")) }}
+{{-       fail (printf "controlPlane.apiServer.extraVolumeMounts: mount %q sets %q, which is not a field of a volume mount" $mountName $field) }}
+{{-     end }}
+{{-   end }}
+{{- end }}
+{{- /* Every addon's valuesOverride becomes the values of another chart, and
+       some charts render the value under a "$tplYaml" key with tpl. */}}
+{{- range $addon, $settings := .Values.addons }}
+{{-   if kindIs "map" $settings }}
+{{-     include "cozy-lib.yaml.assertNoTemplateKeys" (list (printf "addons.%s.valuesOverride" $addon) (get $settings "valuesOverride")) }}
 {{-   end }}
 {{- end }}
 {{- /*
@@ -344,8 +316,9 @@ metadata:
 {{- /*
   Aggregation-layer UID plumbing. What is rendered per version, why an
   opt-out renders nothing rather than failing, and how the operator's own
-  entries change that are in docs/oidc-tenant.md. That table is the one
-  to update; there is deliberately no copy of it here.
+  entries change that are in the "Aggregated API servers" section of the
+  Kubernetes OIDC guide in cozystack/website (kubernetes/oidc-authentication).
+  That table is the one to update; there is deliberately no copy of it here.
 
   The chart never renders a --feature-gates term of its own, so it never
   enables an alpha gate for the operator; it reads the operator's gate entries
@@ -729,7 +702,7 @@ spec:
       {{- if not (or $keptExtraArgs $oidcEnabled) }} []{{ end }}
     extraVolumeMounts:
       {{- with .Values.controlPlane.apiServer.extraVolumeMounts }}
-      {{- toYaml . | nindent 6 }}
+      {{- include "cozy-lib.yaml.toYaml" (list . "controlPlane.apiServer.extraVolumeMounts") | nindent 6 }}
       {{- end }}
       {{- if $oidcEnabled }}
       - name: authentication-config
@@ -741,7 +714,7 @@ spec:
     resources: {{- include "cozy-lib.resources.defaultingSanitize" (list .Values.controlPlane.controllerManager.resourcesPreset .Values.controlPlane.controllerManager.resources $) | nindent 6 }}
   scheduler:
     resources: {{- include "cozy-lib.resources.defaultingSanitize" (list .Values.controlPlane.scheduler.resourcesPreset .Values.controlPlane.scheduler.resources $) | nindent 6 }}
-  dataStoreName: "{{ $etcd }}"
+  dataStoreName: {{ $sharedDataStore | default (include "kubernetes.etcd.dataStoreName" .) | quote }}
   {{- with $admissionControllers }}
   admissionControllers:
     {{- toYaml . | nindent 4 }}
@@ -771,10 +744,18 @@ spec:
           unreachable address. Publishing the Service moves the endpoint onto
           a network the workers share. */}}
     serviceType: {{ ternary "LoadBalancer" "ClusterIP" $isProxmox }}
+    {{- with $vpc }}
+    {{- /* Attaches the apiserver Service to the VPC: inside it, the VPC
+          resolver answers the Service's name with a VIP from the VPC's own
+          range, the only address of the control plane a VPC client can reach.
+          The pools' talos-reconcile Job advertises that VIP. */}}
+    serviceAnnotations:
+      sdn.cozystack.io/vpc: {{ . | quote }}
+    {{- end }}
     ingress:
       extraAnnotations:
         nginx.ingress.kubernetes.io/ssl-passthrough: "true"
-      hostname: {{ .Values.host | default (printf "%s.%s" .Release.Name (include "cozy-lib.ns-host-required" .)) }}:443
+      hostname: {{ printf "%s:443" (.Values.host | default (printf "%s.%s" .Release.Name (include "cozy-lib.ns-host-required" .))) | quote }}
       className: "{{ $ingress }}"
     additionalServicePorts:
       - name: talos-trustd
@@ -796,11 +777,19 @@ spec:
       - {{ printf "%s.%s.svc.%s" .Release.Name .Release.Namespace (include "kubernetes.tenantClusterDomain" .) }}
   deployment:
     podAdditionalMetadata:
+      {{- with $vpc }}
+      annotations:
+        sdn.cozystack.io/vpc: {{ . | quote }}
+      {{- end }}
       labels:
+        {{- if $sharedDataStore }}
         policy.cozystack.io/allow-to-etcd: "true"
+        {{- else }}
+        policy.cozystack.io/allow-to-etcd-cluster: {{ include "kubernetes.etcd.name" . }}
+        {{- end }}
     extraContainers:
       - name: talos-csr-signer
-        image: "{{ default (.Files.Get "images/talos-csr-signer.tag" | trim) .Values.images.talosCsrSigner }}"
+        image: {{ include "cozy-lib.image" (list (.Files.Get "images/talos-csr-signer.tag" | trim) $) | quote }}
         imagePullPolicy: IfNotPresent
         ports:
           - name: trustd
@@ -844,12 +833,12 @@ spec:
         secret:
           secretName: {{ .Release.Name }}-talos-tls-cert
       {{- with .Values.controlPlane.apiServer.extraVolumes }}
-      {{- toYaml . | nindent 6 }}
+      {{- include "cozy-lib.yaml.toYaml" (list . "controlPlane.apiServer.extraVolumes") | nindent 6 }}
       {{- end }}
       {{- if $oidcEnabled }}
       - name: authentication-config
         secret:
-          secretName: {{ $oidcAuthnSecret }}
+          secretName: {{ $oidcAuthnSecret | quote }}
           items:
           - key: config.yaml
             path: config.yaml
@@ -921,5 +910,4 @@ spec:
       {{- toYaml .Values.proxmox.ipv4Config.addresses | nindent 6 }}
     gateway: {{ .Values.proxmox.ipv4Config.gateway | quote }}
     prefix: {{ .Values.proxmox.ipv4Config.prefix }}
-{{- end }}
 {{- end }}

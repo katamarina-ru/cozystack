@@ -1,3 +1,78 @@
+# Partial application specs, keyed by ApplicationDefinition.spec.application.plural.
+# Applies to every application, including external catalogs. Precedence:
+# user-supplied values > applicationDefaults > developer chart/schema defaults.
+# The API applies installation defaults only on creation, including apply-create
+# and dry-run previews (a dry-run stores nothing), and saves them in
+# HelmRelease.spec.values. Changes here never modify or re-render existing
+# applications; edit their saved spec to change their settings.
+#
+# Nonempty objects with declared properties merge recursively. Arrays, dictionaries
+# (additionalProperties), free-form objects and objects whose schema marks
+# x-kubernetes-map-type: atomic are replaced as a whole, so a pool that sets its
+# own registryMirrors never receives platform entries. Explicit {}, [], false, 0,
+# "" and permitted null values win. An empty object disables installation defaults
+# for that object.
+# An object whose children are alternatives that each stand complete carries the
+# atomic marker, or a default for one child is merged into an application that
+# chose another. In the platform packages that is the worker image of a node pool,
+# a vm-disk source and the custom OIDC configuration of a Kubernetes cluster and
+# of a monitoring stack. docs/agents/overview.md says when the marker fits and when
+# it does not.
+# Existing normalization of required, non-nullable null fields still applies.
+# A null set here for a field that also has a developer default is stored as null
+# by kubectl and Terraform, but the dashboard form shows the developer default and
+# stores that instead.
+# Quote quantities such as cpu: "2". The dashboard form validates integer-or-string
+# fields as strings and rejects a number, although the API accepts it.
+# Terraform and other clients may send their own defaults; those are user values
+# and take precedence. Developer defaults retain their chart/schema behavior.
+#
+# The platform renders cozy-system/cozystack-application-defaults with defaults.json.
+# The merge runs only in Go. The dashboard asks for one server-side dry-run when
+# the order page opens and submits the displayed spec; edit uses saved values. It
+# does not read the ConfigMap or compute defaults locally and needs no extra
+# ConfigMap RBAC. Missing configuration means no installation defaults. Invalid
+# JSON, structure or reserved top-level fields also skip defaulting: creation
+# continues with the submitted spec, ordinary validation/admission still runs, and
+# the client gets a warning. These checks cover the whole map, so one entry that is
+# not an object, or one reserved top-level field in any entry, makes every create
+# of every application skip defaults until it is fixed. The warning does not say
+# why; the reason is in the cozystack-api log.
+# Before merging, the API checks the selected entry against its application's
+# OpenAPI schema. Unknown fields require an explicit dictionary or free-form
+# declaration. Properties of an object that merges recursively may be omitted.
+# What is stored as a whole must be complete: array rows, dictionary values,
+# free-form objects and atomic objects are checked with their required fields and
+# their own oneOf. The oneOf of an object that merges recursively is not
+# evaluated, since it cannot be judged on a partial object.
+# Invalid configured values or missing/unreadable schemas skip the selected entry
+# without merging any part of it. Other applications' schemas are checked when
+# creating their instances. Saving this ConfigMap does not validate its payload;
+# inspect the result with kubectl create --dry-run=server -o yaml and a name that
+# is not in use, and again after upgrading an application, whose new schema may no
+# longer accept a configured value.
+# A plural that matches no application gives no message, so a mistyped key does
+# nothing. List the served plurals with:
+#   kubectl get applicationdefinitions -o custom-columns=NAME:.metadata.name,PLURAL:.spec.application.plural
+# Validating admission and policies see the merged spec; a mutating webhook runs
+# before the defaults are applied and does not.
+# Do not put secrets here. Applied values are visible in application specs.
+# These values are not forwarded through cozystack-values or valuesFrom.
+#
+# Example:
+# applicationDefaults:
+#   postgreses:
+#     storageClass: replicated
+#     size: 20Gi
+#   kubernetesnodeses:
+#     talos:
+#       imageFactoryURL: https://factory.example.com
+#       installerRepository: registry.example.com/installer
+#       registryMirrors:
+#         ghcr.io:
+#           endpoints: [https://registry.example.com]
+applicationDefaults: {}
+
 sourceRef:
   kind: OCIRepository
   name: cozystack-platform
@@ -14,7 +89,7 @@ migrations:
   # refuses to advance past a migration file missing from the image (exit 1), so
   # a stale pin fails loudly rather than silently skipping the etcd adoption.
   image: ghcr.io/cozystack/cozystack/platform-migrations:v1.6.0@sha256:6777042e3e9c6bad76e7d96fb64baa115061975f39061cb3ede84e21d0e2213f
-  targetVersion: 59
+  targetVersion: 72
   # Adopt legacy etcd clusters onto the v1alpha2 operator WITHOUT the mandatory
   # pre-adoption safety snapshot (migration 50). Leave false unless migration 50
   # has actually refused to proceed and you accept the risk: adoption rewires
@@ -33,11 +108,50 @@ migrations:
   # Reset it to false once the upgrade is through, or the next platform upgrade
   # that adds an etcd migration will skip its snapshot too.
   etcdAdoptSkipBackup: false
+# Which storage control plane the cluster runs.
+#
+#   linstor   — the default, and what every existing cluster runs.
+#   blockstor — EXPERIMENTAL. A LINSTOR-API-compatible control plane
+#               serving the same CSI driver and StorageClasses. A new
+#               cluster selects it here. A cluster that already holds
+#               LINSTOR volumes moves only through blockstorMigration
+#               below, in the order packages/system/linstor/README.md
+#               gives; changing this value alone does not adopt them.
+#
+# Anything else fails the render rather than defaulting, so a typo
+# cannot quietly deploy the wrong storage control plane. Changing the
+# backend of a running cluster fails the render too until
+# storage.acknowledgeBackendChange names the new backend. On a cluster
+# that holds no volumes yet that confirms the whole switch; on one with
+# LINSTOR volumes it goes together with blockstorMigration: hold.
+#
+# blockstorMigration is set only while blockstor adopts the volumes of a
+# LINSTOR cluster: "hold", then "adopt", then removed. Until it is removed
+# the linstor package deploys blockstor but leaves every piraeus object as
+# it is under linstor. The steps are in packages/system/linstor/README.md.
+storage:
+  backend: linstor
+  blockstorMigration: ""
+
 # Bundle deployment configuration
 bundles:
   system:
     enabled: false
     variant: "isp-full" # Options: "isp-full", "isp-full-generic", "isp-hosted", "isp-slim", "isp-slim-generic", "isp-hosted-slim"
+    # CNI/networking selector for the "isp-full" (Talos) variant:
+    #   "kubeovn-cilium" — KubeOVN fabric + Cilium (default)
+    #   "cozyplane"      — cozyplane eBPF CNI + cozyplane-kpr socket-LB KPR
+    #                      (no Cilium, no kube-proxy). EXPERIMENTAL: no e2e
+    #                      coverage, not for production clusters.
+    # On "cozyplane", CiliumNetworkPolicy objects apply but are NOT ENFORCED
+    # (the CRDs ship inert so stock charts install): tenant network isolation
+    # on the default network, the Cilium host firewall, and the platform
+    # components' own Cilium policies (ingressDeny rules included) are not in
+    # effect.
+    # cozystack-api's SecurityGroup — a restricted interface over
+    # CiliumNetworkPolicy — is not served either; cozyplane's own SecurityGroup
+    # polices traffic inside and across VPCs instead.
+    networkingVariant: "kubeovn-cilium"
   iaas:
     enabled: false
     # gpu-operator variant selector — applies when cozystack.gpu-operator is
@@ -84,9 +198,17 @@ bundles:
 # Network configuration
 networking:
   clusterDomain: "cozy.local"
+  # On the kube-ovn variants the last /21 of podCIDR is reserved for Cilium's
+  # own router and Gateway API Ingress addresses and excluded from kube-ovn
+  # allocation, so podCIDR needs a prefix of /20 or shorter. Each node takes a
+  # /29 of that block, which caps these variants at 256 nodes.
   podCIDR: "10.244.0.0/16"
   podGateway: "10.244.0.1"
   serviceCIDR: "10.96.0.0/16"
+  # Cluster DNS ClusterIP, used by the cozyplane networking variant (the one
+  # cluster-internal door a VPC gateway opens). Empty derives the kubeadm
+  # convention, the service CIDR's .10.
+  clusterDNS: ""
   joinCIDR: "100.64.0.0/16"
   # KubeOVN master nodes override (optional)
   # By default, KubeOVN helm chart uses `lookup` to find control-plane nodes
@@ -95,6 +217,17 @@ networking:
   # Set this to comma-separated list of master node IPs to override.
   kubeovn:
     MASTER_NODES: ""
+  # Confirms a change of the cozystack.networking Package variant on a running
+  # cluster. Changing the variant of the cozystack.cozystack-platform Package
+  # can change that variant (isp-full runs kubeovn-cilium, isp-slim runs cilium,
+  # isp-hosted runs noop), and the operator then deletes the networking
+  # HelmReleases the new variant does not install: isp-full -> isp-hosted
+  # removes Cilium and Kube-OVN. The platform render refuses such a change
+  # while the live Package has another variant, unless this is set to the NEW
+  # networking variant, as named in the render error. It confirms that one
+  # switch only; a leftover value does not cover a later switch to a different
+  # variant.
+  acknowledgeVariantChange: ""
   # In-cluster (east-west) transport encryption. Opt-in, OFF by default.
   #
   # When enabled, pod-to-pod traffic that crosses nodes is encrypted at the
@@ -154,14 +287,23 @@ networking:
   # When on, the plugins are written every time the Multus pod is recreated,
   # replacing files of the same name. 14 of the upstream reference plugins are
   # installed; loopback, dhcp, dummy and tap are left alone. See
-  # docs/vm-external-vlan.md.
+  # packages/system/multus/README.md.
   #
   # On a running cluster this is set on the `platform` component of the
   # `cozystack.cozystack-platform` Package CR, the same path as backupStorage
-  # (see docs/operations/backup-classes.md). Editing the multus HelmRelease or
+  # (see https://cozystack.io/docs/v1/operations/services/backup-classes/). Editing the multus HelmRelease or
   # the child Package cozystack.multus directly is reverted by the platform
   # reconcile.
   # stageCniPlugins: true
+  # Resources of the kube-multus container, merged over the defaults in
+  # packages/system/multus/values.yaml, which also say why there is no CPU limit.
+  # Unset keeps those defaults. The multus chart refuses to render without a
+  # memory limit and a memory request. Set on a running cluster the same way as
+  # stageCniPlugins above.
+  # multus:
+  #   resources:
+  #     limits:
+  #       memory: 8Gi
 
 # Service publishing and ingress configuration
 publishing:
@@ -504,6 +646,27 @@ authentication:
     # it here would put the platform clients, the cluster-admin roles and every
     # end user inside it.
     realmName: "cozy"
+    # Public hostname Keycloak is served on, without scheme or path. Empty means
+    # keycloak.<publishing.host>. It is the host of the OIDC issuer
+    # (https://<keycloakHost>/realms/<realmName>), so the Keycloak Ingress and
+    # KC_HOSTNAME, the dashboard and linstor-gui gatekeepers, Grafana SSO, the
+    # info kubeconfig and tenant Kubernetes clusters in oidc.mode System all
+    # follow it. As with realmName, the apiserver OIDC issuer is set out-of-band
+    # via talm oidcIssuerUrl and must name the same host.
+    #
+    # Changing it on a running cluster changes the issuer of every token minted
+    # afterwards: sessions and refresh tokens issued under the old host stop
+    # being accepted, and the apiserver must trust the new issuer first.
+    #
+    # Certificates that cover the whole apex do not stretch to a host outside
+    # it. In wildcard mode (publishing.certificates.wildcard or
+    # wildcardSecretName) the Keycloak Ingress relies on the wildcard
+    # certificate, which covers *.<publishing.host> only; on the Gateway path
+    # the dns01, existingSecret and edge cert modes render listeners for the
+    # apex alone, so the Keycloak HTTPRoute finds no listener. Pick a host one
+    # label under publishing.host, or provide a certificate and listener that
+    # cover it.
+    keycloakHost: ""
     # In-cluster URL of the KeyCloak realm, used for backend-to-backend requests. oauth2-proxy runs
     # with --skip-oidc-discovery and sends every backend call (token, jwks, userinfo, logout) to this
     # URL, while browser-facing redirects keep pointing at the external host.
@@ -525,6 +688,19 @@ authentication:
     # OIDC discovery; any other value -> used verbatim. An explicit value is not rewritten, so a
     # custom realm paired with an explicit URL must name the same realm.
     keycloakInternalUrl: null
+    # Additional CA trust anchors for the bundled Keycloak server (LDAPS,
+    # external IdPs, SMTP). Each entry selects one key from an existing Secret
+    # or ConfigMap in cozy-keycloak; key defaults to ca.crt. Trust applies to
+    # the entire server across all realms. See packages/system/keycloak/values.yaml
+    # for supported formats, incoming-client-mTLS scope and rotation behavior.
+    # Ignored when oidc.enabled is false: no Keycloak Package is emitted. An
+    # existing Package and its rendered truststores remain on the cluster
+    # (helm.sh/resource-policy: keep).
+    keycloakTruststores: []
+    # - configMapName: organization-ca
+    #   key: ca.crt
+    # - secretName: partner-ca
+    #   key: certificates.pem
 # Gateway API configuration
 gateway:
   # Enable Gateway API support across the platform. When true:
@@ -644,7 +820,28 @@ gateway:
     - cozy-kubevirt-cdi
     - cozy-monitoring
     - cozy-linstor-gui
+    - cozy-observability-proxy
     - default
+# Platform ingress configuration.
+ingress:
+  # Whether the root tenant (tenant-root) runs its own ingress-nginx, i.e.
+  # Tenant/root spec.ingress=true. It decides whether tenant-root's
+  # _namespace.ingress names tenant-root or stays empty, which is what
+  # applications there (SeaweedFS waiting on ingress-nginx-system, the
+  # ingressClassName of their Ingresses) and every tenant inheriting from the
+  # root read. Nothing in the charts sets Tenant/root spec.ingress, so keep
+  # this in sync with it by hand; changing it re-renders cozystack-basics and
+  # the releases reading the cozystack-values Secret. The default is true only
+  # to keep the value existing clusters already render.
+  rootEnabled: true
+
+# Platform object storage configuration.
+seaweedfs:
+  # Whether the root tenant (tenant-root) runs SeaweedFS, i.e. Tenant/root
+  # spec.seaweedfs=true. Tenants without their own SeaweedFS take tenant-root
+  # as their S3 only when this is true. Keep it in sync with Tenant/root
+  # spec.seaweedfs, the default true preserves the historical behaviour.
+  rootEnabled: true
 # Platform monitoring configuration.
 monitoring:
   # Whether the root tenant (tenant-root) hosts the platform
@@ -662,6 +859,23 @@ monitoring:
   # here is true only to preserve the historical always-create behaviour;
   # operators MUST set it to match their actual Tenant/root spec.monitoring.
   rootEnabled: true
+  # The rate, in bytes per second counted uncompressed and before the
+  # collector samples, at which each tenant using shared-central tracing may
+  # write into the traces store tenant-root hosts; each tenant's collector
+  # refuses data above it, with a 429 an OTLP/HTTP sender retries and a
+  # RESOURCE_EXHAUSTED an OTLP/gRPC sender drops, so central tenants should
+  # export over HTTP; a request above 3 MiB gets a 400, not retried. 0 keeps
+  # the default of about 97 KiB/s: over the two days VictoriaTraces always
+  # keeps, one tenant writes at most the disk cap of a default 10Gi store,
+  # counted uncompressed, and the store keeps it compressed and only the
+  # sampled share of it (samplingPercentage). Each collector pod starts with a
+  # full bucket, so a pod start lets through above the rate up to 5 MiB, or
+  # one second of the pod's share of the rate when that is larger. Raise it
+  # with the store's size, as a whole number up to 1099511627776 (1 TiB/s);
+  # anything else fails the render. A change upgrades every release in every
+  # tenant once, since it travels in the cozystack-values Secret they all
+  # read.
+  tracingCentralTenantBytesPerSecond: 0
 # Backup storage overrides for the platform-managed cozy-default BackupClass.
 # Everything set here is forwarded verbatim into the emitted
 # cozystack.backupstrategy-controller Package CR as
@@ -671,7 +885,7 @@ monitoring:
 # documents every knob: provisionBucket, bucketName, endpoint, region,
 # forcePathStyle, systemSecretName, systemNamespaces, …). Admins set this via
 # spec.components.platform.values.backupStorage on the
-# cozystack.cozystack-platform Package — see docs/operations/backup-classes.md.
+# cozystack.cozystack-platform Package — see https://cozystack.io/docs/v1/operations/services/backup-classes/.
 # Empty (the default) forwards nothing and keeps the child chart defaults.
 backupStorage: {}
 
@@ -697,11 +911,20 @@ backupStrategyController: {}
 # cozystack.kubernetes-worker-image to bundles.enabledPackages -- the package is
 # opt-in and this key alone does not enable it. The two knobs that decide
 # whether the feature is usable at all are imageFactoryURL (an air-gapped or
-# rate-limited cluster must repoint the single import) and storageClass (CDI
-# cannot clone across StorageClasses, so a cluster whose worker pools are not on
-# `replicated` must move the golden onto their class). Empty (the default)
-# forwards nothing and keeps the child chart defaults.
+# rate-limited cluster must repoint the single import) and storageClass (a
+# worker pool refuses a golden on another StorageClass, so a cluster whose
+# worker pools are not on `replicated` must move the golden onto their class).
+# Empty (the default) forwards nothing and keeps the child chart defaults.
 kubernetesWorkerImage: {}
+# StorageClasses for the etcd each tenant Kubernetes cluster runs for its control
+# plane, chosen by its member count. Three members already replicate through
+# Raft, so a node-local class avoids replicating the data a second time; a single
+# member has nothing but its volume, so a replicated class lets it outlive its
+# node. Empty leaves the namespace default StorageClass. A cluster's etcd reads
+# this once, when it is created: the class of an existing etcd cannot change.
+kubernetesEtcd:
+  storageClassLocal: ""
+  storageClassReplicated: ""
 # Pod scheduling configuration
 scheduling:
   globalAppTopologySpreadConstraints: ""
@@ -727,37 +950,6 @@ scheduling:
 #   loginTheme: acme
 #   loginThemeImage: registry.example.com/acme-keycloak-theme:v1
 branding: {}
-# Container registry mirrors configuration
-#
-# Example:
-# registries:
-#   mirrors:
-#     docker.io:
-#       endpoints:
-#         - http://10.0.0.1:8082
-#     ghcr.io:
-#       endpoints:
-#         - http://10.0.0.1:8083
-#     gcr.io:
-#       endpoints:
-#         - http://10.0.0.1:8084
-#     registry.k8s.io:
-#       endpoints:
-#         - http://10.0.0.1:8085
-#     quay.io:
-#       endpoints:
-#         - http://10.0.0.1:8086
-#     cr.fluentbit.io:
-#       endpoints:
-#         - http://10.0.0.1:8087
-#     docker-registry3.mariadb.com:
-#       endpoints:
-#         - http://10.0.0.1:8088
-#   config:
-#     "10.0.0.1:8082":
-#       tls:
-#         insecureSkipVerify: true
-registries: {}
 # Resource allocation ratios
 resources:
   cpuAllocationRatio: 10

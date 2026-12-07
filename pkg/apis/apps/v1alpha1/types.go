@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"encoding/json"
+
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -55,12 +57,43 @@ type ApplicationStatus struct {
 	// ExternalIPsCount holds the number of LoadBalancer services with assigned external IPs for Tenant applications.
 	// +optional
 	ExternalIPsCount int32 `json:"externalIPsCount,omitempty"`
+	// InstallFailures is the install failure count of the underlying HelmRelease.
+	// It counts only attempts that recorded a Helm release, so a failure before
+	// Helm records one, such as a chart that fails to render, shows only as
+	// Ready=False; a failure to apply the rendered resources is counted. It
+	// resets when the desired state (generation, chart version, values) changes,
+	// and on success only under the RetryOnFailure strategy, so a Ready release
+	// may carry it.
+	// +optional
+	InstallFailures int64 `json:"installFailures,omitempty"`
+	// UpgradeFailures is the upgrade failure count of the underlying HelmRelease,
+	// with the same counting and reset rules as InstallFailures.
+	// +optional
+	UpgradeFailures int64 `json:"upgradeFailures,omitempty"`
+	// LastAttemptedReleaseAction is the last release action (install or upgrade)
+	// the underlying HelmRelease attempted.
+	// +optional
+	LastAttemptedReleaseAction string `json:"lastAttemptedReleaseAction,omitempty"`
 }
 
-// SchedulingClass returns the scheduling class requested by this Application.
-// TODO: read from a dedicated Application field once the struct is extended.
+// SchedulingClass returns the scheduling class requested by this Application,
+// parsed from its Spec JSON under the top-level `schedulingClass` key. It is a
+// request: the lineage webhook applies it in place of the tenant-level class
+// only when the namespace allows it and the SchedulingClass exists.
+//
+// A missing or empty field returns "" — the caller then falls back to the
+// namespace-level scheduling class.
 func (in Application) SchedulingClass() string {
-	return ""
+	if in.Spec == nil || len(in.Spec.Raw) == 0 {
+		return ""
+	}
+	var s struct {
+		SchedulingClass string `json:"schedulingClass,omitempty"`
+	}
+	if err := json.Unmarshal(in.Spec.Raw, &s); err != nil {
+		return ""
+	}
+	return s.SchedulingClass
 }
 
 // GetConditions returns the status conditions of the object.

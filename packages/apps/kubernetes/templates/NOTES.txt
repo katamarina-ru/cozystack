@@ -1,6 +1,6 @@
 To get the static admin kubeconfig (break-glass) for this cluster:
 
-  kubectl get secret -n {{ .Release.Namespace }} {{ .Release.Name }}-admin-kubeconfig -o go-template='{{`{{ printf "%s\n" (index .data "super-admin.conf" | base64decode) }}`}}'
+  kubectl get tenantsecret -n {{ .Release.Namespace }} {{ .Release.Name }}-admin-kubeconfig -o go-template='{{`{{ printf "%s\n" (index .data "super-admin.conf" | base64decode) }}`}}'
 
 {{- if ne .Values.oidc.mode "None" }}
 
@@ -10,7 +10,7 @@ OIDC is enabled for this cluster (spec.oidc.mode={{ .Values.oidc.mode }}).
   Per-user kubeconfig wired to `kubectl oidc-login` (one-shot install
   of the plugin is a prerequisite — `kubectl krew install oidc-login`):
 
-    kubectl get secret -n {{ .Release.Namespace }} {{ .Release.Name }}-oidc-kubeconfig -o jsonpath='{.data.kubeconfig}' | base64 -d > {{ .Release.Name }}.kubeconfig
+    kubectl get tenantsecret -n {{ .Release.Namespace }} {{ .Release.Name }}-oidc-kubeconfig -o jsonpath='{.data.kubeconfig}' | base64 -d > {{ .Release.Name }}.kubeconfig
     kubectl --kubeconfig {{ .Release.Name }}.kubeconfig get pods --all-namespaces
 
   The first command writes the OIDC-ready kubeconfig to disk; the
@@ -46,4 +46,21 @@ labelled node-role.kubernetes.io/ingress-nginx. Give at least one
 KubernetesNodes pool `roles: [ingress-nginx]`, otherwise the controller has
 nowhere to run and ingress stays unavailable (the chart no longer fails the
 render for this — it is a runtime requirement).
+{{- end }}
+{{- $sharedDataStore := include "kubernetes.etcd.sharedDataStore" . }}
+
+{{- if $sharedDataStore }}
+
+This cluster keeps its control-plane state on the shared DataStore
+{{ $sharedDataStore }}, which it ran on before Cozystack gave each cluster its
+own etcd. Nothing moves it off that DataStore automatically.
+{{- else }}
+
+This cluster keeps its control-plane state in its own etcd,
+EtcdCluster/{{ include "kubernetes.etcd.name" . }}: {{ .Values.etcd.replicas }} member(s), each starting at
+1000m CPU / 512Mi memory limits with a 4Gi volume, counted against this
+tenant's resource quota. Where a VerticalPodAutoscaler runs, it sizes each
+member's requests as it is recreated, up to 5000m CPU / 8Gi memory divided by
+the platform's CPU and memory allocation ratios (500m / 8Gi at the default
+ratios of 10 and 1), with the limits scaled in proportion.
 {{- end }}

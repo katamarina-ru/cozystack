@@ -110,6 +110,7 @@ func TestUpdate_ForceAllowCreate_RejectsTenantDashName(t *testing.T) {
 
 	r := &REST{
 		c: fakeClient,
+		w: fakeClient,
 		gvr: schema.GroupVersionResource{
 			Group:    appsv1alpha1.GroupName,
 			Version:  "v1alpha1",
@@ -465,6 +466,12 @@ func TestWarnRemovedKubernetesFields(t *testing.T) {
 			kindName: "Kubernetes",
 			specJSON: `{"nodeGroups":{},"nodeHealthCheck":{"maxUnhealthy":"50%"},"maxNodeProvisionTime":"10m"}`,
 			wantKeys: []string{"nodeGroups", "nodeHealthCheck", "maxNodeProvisionTime"},
+		},
+		{
+			name:     "kubernetes with a stored talos block warns",
+			kindName: "Kubernetes",
+			specJSON: `{"version":"v1.35","talos":{"version":"v1.13.6"}}`,
+			wantKeys: []string{"talos"},
 		},
 		{
 			name:     "kubernetes without removed fields does not warn",

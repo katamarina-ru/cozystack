@@ -5,9 +5,7 @@ suite: per-pool worker image source (osImage.builtin / osImage.factory)
 #   - osImage.builtin                 -> CDI clone of the golden DataVolume in
 #                                      cozy-public (talos-worker-<schematicID>-<version>).
 # The golden DataVolume and the CAPI LIST kinds are mocked via kubernetesProvider;
-# lookup() is otherwise empty under `helm template`. The default talos.* is
-# schematicID ce4c98…/v1.13.6, so the default golden name is
-# talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6.
+# lookup() is otherwise empty under `helm template`.
 #
 # The no-worker-roll invariant (an image-omitted pool must render a
 # KubevirtMachineTemplate whose content-hash name is unchanged by this feature) is
@@ -21,6 +19,7 @@ release:
   namespace: tenant-test
 
 set:
+  talos.version: v1.13.0
   cluster: myk8s
   _cluster:
     cluster-domain: cozy.local
@@ -72,14 +71,14 @@ kubernetesProvider:
     - kind: KubevirtMachineTemplate
       apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
       metadata: {name: ignored-kmt, namespace: tenant-test}
-    # The golden for the default talos.* (present and populated, so builtin clones
+    # The golden for the suite's talos.* (present and populated, so builtin clones
     # succeed). storage 6Gi and storageClassName replicated mirror the catalog
     # defaults, giving the diskSize>=golden and same-StorageClass guards real values
     # to compare against; phase Succeeded satisfies the readiness gate.
     - kind: DataVolume
       apiVersion: cdi.kubevirt.io/v1beta1
       metadata:
-        name: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+        name: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         namespace: cozy-public
       spec:
         storage:
@@ -119,6 +118,54 @@ kubernetesProvider:
           storageClassName: replicated
       status:
         phase: Failed
+    # Goldens whose importer has restarted. CDI leaves an unreachable URL in
+    # progress and restarts the importer instead of reaching Failed, so restarts
+    # plus an importer that is not running now is what marks one as failing.
+    - kind: DataVolume
+      apiVersion: cdi.kubevirt.io/v1beta1
+      metadata: {name: talos-worker-stuck-v1.0.0, namespace: cozy-public}
+      spec: &goldenSpec
+        storage:
+          resources: {requests: {storage: 6Gi}}
+          storageClassName: replicated
+      status:
+        phase: ImportInProgress
+        # A string: helm-unittest's lookup cannot deep-copy an int, and | int takes either.
+        restartCount: "3"
+        conditions:
+          - {type: Running, status: "False", reason: Error}
+    - kind: DataVolume
+      apiVersion: cdi.kubevirt.io/v1beta1
+      metadata: {name: talos-worker-recovered-v1.0.0, namespace: cozy-public}
+      spec: *goldenSpec
+      status:
+        phase: ImportInProgress
+        restartCount: "5"
+        conditions:
+          - {type: Running, status: "True", reason: Pod is running}
+    - kind: DataVolume
+      apiVersion: cdi.kubevirt.io/v1beta1
+      metadata: {name: talos-worker-flaky-v1.0.0, namespace: cozy-public}
+      spec: *goldenSpec
+      status:
+        phase: ImportInProgress
+        restartCount: "2"
+        conditions:
+          - {type: Running, status: "False", reason: Error}
+    - kind: DataVolume
+      apiVersion: cdi.kubevirt.io/v1beta1
+      metadata: {name: talos-worker-done-v1.0.0, namespace: cozy-public}
+      spec: *goldenSpec
+      status:
+        phase: Succeeded
+        restartCount: "4"
+        conditions:
+          - {type: Running, status: "False", reason: Completed}
+    - kind: DataVolume
+      apiVersion: cdi.kubevirt.io/v1beta1
+      metadata: {name: talos-worker-norunning-v1.0.0, namespace: cozy-public}
+      spec: *goldenSpec
+      status: {phase: ImportInProgress, restartCount: "3"}
     # A populated golden that declares no storage request at all. The size guard
     # reads spec.storage.resources.requests.storage, so its presence gate is the
     # branch that decides between comparing and skipping; without a fixture the
@@ -147,7 +194,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.http.url
-          value: https://factory.talos.dev/image/ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515/v1.13.6/openstack-amd64.raw.xz
+          value: https://factory.talos.dev/image/ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515/v1.13.0/openstack-amd64.raw.xz
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].metadata.annotations
@@ -162,7 +209,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.http.url
-          value: https://factory.talos.dev/image/ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515/v1.13.6/openstack-amd64.raw.xz
+          value: https://factory.talos.dev/image/ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515/v1.13.0/openstack-amd64.raw.xz
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
 
   - it: osImage.factory overrides import from the given mirror / schematic / version
@@ -189,7 +236,7 @@ tests:
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
-          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
       # usePopulator=false is what pins the legacy import behaviour, so the clone
       # path must not carry it; the golden annotation replaces it there.
@@ -200,7 +247,7 @@ tests:
       # pinning a golden before deleting it.
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].metadata.annotations["kubernetes-worker-image.cozystack.io/golden"]
-          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
 
   - it: osImage.builtin with an explicit schematicID/version clones that golden
@@ -208,11 +255,11 @@ tests:
       osImage:
         builtin:
           schematicID: ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515
-          version: v1.13.6
+          version: v1.13.0
     asserts:
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
-          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
 
   - it: osImage.builtin fails the render when the requested golden is absent
@@ -223,7 +270,7 @@ tests:
           version: v9.9.9
     asserts:
       - failedTemplate:
-          errorPattern: 'osImage\.builtin requested golden DataVolume "talos-worker-doesnotexist-v9\.9\.9" not found in cozy-public'
+          errorPattern: 'osImage\.builtin requested golden image "talos-worker-doesnotexist-v9\.9\.9" not found in cozy-public'
 
   - it: setting both osImage.builtin and osImage.factory fails the render
     set:
@@ -271,8 +318,56 @@ tests:
       - failedTemplate:
           errorPattern: 'golden DataVolume "talos-worker-failed-v1\.0\.0" in cozy-public failed to import \(phase Failed\)'
 
-  # Cross-StorageClass clone: CDI would silently fall back to a host-assisted copy
-  # over the pod network, the exact transfer osImage.builtin exists to avoid.
+  - it: osImage.builtin fails the render when the golden importer keeps failing
+    set:
+      osImage:
+        builtin: {schematicID: stuck, version: v1.0.0}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'golden DataVolume "talos-worker-stuck-v1\.0\.0" in cozy-public keeps failing to import \(3 importer restarts\).*lifts by itself.*a recreated importer pod counts as not running until its container starts'
+
+  - it: osImage.builtin clones a golden whose importer restarted but is running again
+    set:
+      osImage:
+        builtin: {schematicID: recovered, version: v1.0.0}
+    asserts:
+      - equal:
+          path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
+          value: talos-worker-recovered-v1.0.0
+        documentSelector: {path: kind, value: KubevirtMachineTemplate}
+
+  - it: osImage.builtin clones a golden whose importer failed fewer than three times
+    set:
+      osImage:
+        builtin: {schematicID: flaky, version: v1.0.0}
+    asserts:
+      - equal:
+          path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
+          value: talos-worker-flaky-v1.0.0
+        documentSelector: {path: kind, value: KubevirtMachineTemplate}
+
+  - it: osImage.builtin clones a golden that Succeeded after its importer restarted
+    set:
+      osImage:
+        builtin: {schematicID: done, version: v1.0.0}
+    asserts:
+      - equal:
+          path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
+          value: talos-worker-done-v1.0.0
+        documentSelector: {path: kind, value: KubevirtMachineTemplate}
+
+  - it: osImage.builtin clones a golden whose importer restarted and reports no Running condition
+    set:
+      osImage:
+        builtin: {schematicID: norunning, version: v1.0.0}
+    asserts:
+      - equal:
+          path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
+          value: talos-worker-norunning-v1.0.0
+        documentSelector: {path: kind, value: KubevirtMachineTemplate}
+
+  # Cross-StorageClass clone: a host-assisted copy over the pod network, or a
+  # clone left to the CSI driver to support, so the pool is refused.
   - it: osImage.builtin fails when the pool storageClass differs from the golden's
     set:
       storageClass: local
@@ -290,7 +385,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
-          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
 
   # The mirror of the case below, from the pool side: an empty POOL class with no
@@ -305,7 +400,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
-          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
 
   # A golden with no storageClassName means "the cluster default". With no default
@@ -434,7 +529,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
-          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
       - notExists:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.http
@@ -451,7 +546,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
-          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
 
   # The no-osImage default DOES interpolate it, so it stays refused there. This

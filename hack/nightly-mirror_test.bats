@@ -8,17 +8,13 @@
 # tree), and every copy targets the destination registry with the source digest
 # preserved.
 #
-# Harness note: the CI path is hack/cozytest.sh, NOT real bats — see the same
-# note in hack/promote-retag_test.bats. No `run`, `$status`, `$output`, `skip`,
-# or setup()/teardown(); each @test is a shell function under `set -eu -x`, so a
-# non-zero exit aborts the test (that is the exit-0 assertion). A test that
-# expects a non-zero exit must capture it with `|| rc=$?`. mikefarah yq is
-# assumed present (provided by the test toolchain).
+# The compatibility pass uses cozytest's POSIX translator, so expected errors
+# are captured explicitly without Bats-only run/status helpers.
+# Test-level EXIT traps hide Bats' failing TAP results; cleanup follows assertions.
 #
-# Test-level EXIT traps replace Bats' own handler and hide failing TAP results.
-# Cleanup follows aborting assertions; see docs/agents/e2e-testing.md.
-#
-# Run with: hack/cozytest.sh hack/nightly-mirror_test.bats
+# Run with: bats hack/nightly-mirror_test.bats
+
+load test_helper
 
 # Build a synthetic baked tree exercising all four image-ref shapes plus the
 # refs that MUST be filtered (third-party host, cozystack-packages artifact).
@@ -200,17 +196,17 @@ _stub_registry() {
   grep -q 'docker://iad.ocir.io/idyksih5sir9/cozystack/digesthost@sha256:.* docker://ghcr.io/cozystack/cozystack/digesthost:0.0.0-nightly.test' "$tmp/out"
   grep -q 'docker://iad.ocir.io/idyksih5sir9/cozystack/globalreg@sha256:.* docker://ghcr.io/cozystack/cozystack/globalreg:0.0.0-nightly.test' "$tmp/out"
   # The digest-less sibling under global.images is not invented into a ref.
-  ! grep -q '/other' "$tmp/out"
+  if grep -q '/other' "$tmp/out"; then echo "FAIL: a digest-less entry must not be invented into a ref"; false; fi
   # An owned ref sharing a file with a map-typed `repository` survives.
   grep -q 'docker://ghcr.io/cozystack/cozystack/survivor:0.0.0-nightly.test' "$tmp/out"
   # A floating tag is moved alongside the pinned version.
   grep -q 'docker://ghcr.io/cozystack/cozystack/foo:nightly' "$tmp/out"
 
   # Third-party images never appear in the copy plan.
-  ! grep -q 'docker.io/clastix' "$tmp/out"
-  ! grep -q 'docker.io/vendor' "$tmp/out"
+  if grep -q 'docker.io/clastix' "$tmp/out"; then echo "FAIL: a third-party image must not be mirrored"; false; fi
+  if grep -q 'docker.io/vendor' "$tmp/out"; then echo "FAIL: a third-party image must not be mirrored"; false; fi
   # The cozystack-packages artifact is excluded — it is rebuilt downstream.
-  ! grep -qE 'skopeo copy.*cozystack-packages' "$tmp/out"
+  if grep -qE 'skopeo copy.*cozystack-packages' "$tmp/out"; then echo "FAIL: the packages artifact must not be mirrored"; false; fi
 
   # The host rewrite is planned source->dest, reported by intent for both
   # expressions the real path applies: the '<host>/' prefix and the bare-host
@@ -300,7 +296,7 @@ _stub_registry() {
   # the whole-value host is rewritten, and the repository beside it is untouched
   grep -q '^    address: ghcr.io/cozystack/cozystack$' "$tmp/tree/system/globalreg/values.yaml"
   grep -q '^      repository: globalreg$' "$tmp/tree/system/globalreg/values.yaml"
-  ! grep -q 'iad.ocir.io' "$tmp/tree/system/globalreg/values.yaml"
+  if grep -q 'iad.ocir.io' "$tmp/tree/system/globalreg/values.yaml"; then echo "FAIL: the source registry host must not survive the rewrite"; false; fi
 
   # a contiguous ref is still rewritten exactly once, not double-prefixed
   grep -q '^image: ghcr.io/cozystack/cozystack/foo:main@sha256:' "$tmp/tree/system/foo/values.yaml"

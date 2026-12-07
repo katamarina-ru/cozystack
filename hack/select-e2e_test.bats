@@ -2,17 +2,19 @@
 # -----------------------------------------------------------------------------
 # Unit tests for hack/select-e2e.sh
 #
-# cozytest.sh's awk parser recognizes only @test blocks and a bare `}` on its
-# own line; there is no bats `run` or `$status`. Each test runs as a shell
-# function under `set -eu -x`, so assertions are direct shell tests that exit
-# non-zero on failure. setup()/teardown() are not honored — each test creates
-# and cleans its own scratch dir.
+# CI runs this file under Bats through `make bats-unit-tests`. It also remains
+# compatible with the legacy `hack/cozytest.sh` translator, whose awk parser
+# recognizes only @test blocks and a bare `}` on its own line. The tests avoid
+# `run`, `$status`, setup(), and teardown() for that compatibility path and use
+# direct shell assertions with inline fixture cleanup.
 #
 # Test-level EXIT traps replace Bats' own handler and hide failing TAP results.
 # Cleanup follows aborting assertions; see docs/agents/e2e-testing.md.
 #
-# Run with: hack/cozytest.sh hack/select-e2e_test.bats
+# Run with: bats hack/select-e2e_test.bats
 # -----------------------------------------------------------------------------
+
+load test_helper
 
 # Assert that a selection is the WHOLE suite list, not merely a long one.
 #
@@ -31,8 +33,8 @@
 # expanded, but not which side is which, and reading a whole-tree diff off a trace
 # line is exactly the moment a test stops being worth having.
 full_suite_list() {
-    find hack/e2e-chainsaw -mindepth 2 -maxdepth 2 \( -name chainsaw-test.yaml -o -name chainsaw-test.yml \) \
-      | sed -e 's,^hack/e2e-chainsaw/,,' -e 's,/chainsaw-test\.yaml$,,' -e 's,/chainsaw-test\.yml$,,' \
+    find hack/e2e-chainsaw -mindepth 2 \( -not -type d -o -name chainsaw-test.yaml -o -name chainsaw-test.yml \) \
+      | sed -nE 's,^hack/e2e-chainsaw/([^/]+)/(.*/)?(chainsaw-test|[0-9]+-[^/]*)\.ya?ml$,\1,p' \
       | sort -u | paste -sd ' ' -
 }
 
@@ -61,7 +63,7 @@ assert_full_suite() {
 @test "operator diff selects all dependent app suites" {
     # postgres-operator is depended on by postgres-application, harbor-application
     # (Harbor uses postgres as its backing DB), and monitoring-application (Grafana
-    # DB). monitoring has no chainsaw suite so it's filtered out by the selector.
+    # DB), each of which has a chainsaw suite.
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
     echo "packages/system/postgres-operator/values.yaml" > "$tmp/diff"
@@ -121,7 +123,7 @@ assert_full_suite() {
     rm -rf "$tmp"
 }
 
-@test "a CDI change selects the suite that exercises a VMDisk" {
+@test "a CDI change selects a closure that keeps VMDisk and CDI" {
     # kubevirt-cdi reaches vm-disk-application and nothing else runnable, so
     # until vm-disk-application mapped to a suite every CDI change ran all of
     # them. The vminstance suite creates a VMDisk and asserts the DataVolume
@@ -131,6 +133,9 @@ assert_full_suite() {
     echo "packages/system/kubevirt-cdi/values.yaml" > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
     [ "$output" = "vminstance" ]
+    closure=$(hack/select-install.sh "$output" "$tmp/sources")
+    printf '%s\n' "$closure" | tr ' ' '\n' | grep -Fxq cozystack.vm-disk-application
+    printf '%s\n' "$closure" | tr ' ' '\n' | grep -Fxq cozystack.kubevirt-cdi
     rm -rf "$tmp"
 }
 
@@ -194,6 +199,23 @@ assert_full_suite() {
     echo "docs/README.md" > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
     [ -z "$output" ]
+    rm -rf "$tmp"
+}
+
+@test "the CI-only tools select nothing and do not escalate the rest" {
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    printf '%s\n' cmd/backport-batch/report_test.go cmd/api-gate/main.go > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    [ -z "$output" ]
+    # Beside a package, the package alone decides the selection.
+    printf '%s\n' cmd/backport-batch/main.go packages/apps/postgres/values.yaml > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    assert_selection "a CI-only tool must not widen a package selection" "$output" "postgres"
+    # Any other cmd/ directory is a shipped binary and still escalates.
+    echo "cmd/cozystack-api/main.go" > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources" 2>/dev/null)
+    assert_full_suite "$output"
     rm -rf "$tmp"
 }
 
@@ -280,11 +302,77 @@ assert_full_suite() {
     rm -rf "$tmp"
 }
 
+@test "redis backup harness edit selects the valkey suite that also runs it" {
+    # valkey-backup-roundtrip drives examples/backups/redis with
+    # APP_KIND=Valkey, so a change to that harness must run both suites.
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    echo "examples/backups/redis/00-helpers.sh" > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    [ "$output" = "redis valkey" ]
+    rm -rf "$tmp"
+}
+
+@test "a velero change selects the vminstance suite" {
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    echo "packages/system/velero/values.yaml" > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    rm -rf "$tmp"
+    case " $output " in *" vminstance "*) ;; *) echo "a velero change selected '$output'" >&2; exit 1 ;; esac
+}
+
+@test "vmi/vmdisk backup harness edit selects the vminstance suite" {
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    for f in examples/backups/vmi/run-all.sh examples/backups/vmdisk/run-all.sh; do
+        echo "$f" > "$tmp/diff"
+        output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+        [ "$output" = "vminstance" ]
+    done
+    rm -rf "$tmp"
+}
+
+@test "vmi restore-to-copy step, which the suite skips, selects nothing" {
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    echo "examples/backups/vmi/07-restore-to-copy.sh" > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources") || true
+    rm -rf "$tmp"
+    [ -z "$output" ]
+}
+
 @test "backup example without a matching suite selects nothing" {
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
     echo "examples/backups/no-such-app/run.sh" > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources") || true
+    [ -z "$output" ]
+    rm -rf "$tmp"
+}
+
+@test "a file directly under examples/backups escalates instead of selecting nothing" {
+    # A file beside the per-app directories rather than inside one belongs to
+    # no single walkthrough, so it is treated as shared by all of them. It
+    # matched neither backup rule and fell to examples/ in
+    # inert_config_pattern, so an edit to it selected nothing.
+    # README.md stays inert through the *.md rule, which runs first.
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    for diff in "examples/backups/common.sh" \
+        "examples/backups/common.sh examples/backups/postgres/run-all.sh"; do
+        printf '%s\n' $diff > "$tmp/diff"
+        output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources" 2>"$tmp/err")
+        assert_selection "a loose backup file was not escalated for: $diff" \
+            "$output" "$(full_suite_list)"
+        if ! grep -q "select-e2e: 'examples/backups/common.sh' belongs to no single backup walkthrough" "$tmp/err"; then
+            echo "the escalation must name the file; stderr was:" >&2
+            cat "$tmp/err" >&2
+            exit 1
+        fi
+    done
+    echo examples/backups/README.md > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
     [ -z "$output" ]
     rm -rf "$tmp"
 }
@@ -453,7 +541,7 @@ assert_full_suite() {
     # escalated to the full run.
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
-    echo "hack/e2e-chainsaw/backup/chainsaw-test.yaml.disabled" > "$tmp/diff"
+    echo "hack/e2e-chainsaw/kubernetes-proxmox/chainsaw-test.yaml.disabled" > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
     [ -z "$output" ]
     rm -rf "$tmp"
@@ -465,7 +553,7 @@ assert_full_suite() {
     # that would silently unselect real work committed in the same change.
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
-    printf '%s\n' hack/e2e-chainsaw/backup/chainsaw-test.yaml.disabled \
+    printf '%s\n' hack/e2e-chainsaw/kubernetes-proxmox/chainsaw-test.yaml.disabled \
         packages/apps/postgres/values.yaml > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
     [ "$output" = "postgres" ]
@@ -502,6 +590,24 @@ assert_full_suite() {
     done
     # And an inert unit bats file beside a real app path must not mask it.
     printf '%s\n' hack/select-e2e_test.bats packages/apps/postgres/values.yaml > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    [ "$output" = "postgres" ]
+    rm -rf "$tmp"
+}
+
+@test "the shared unit Bats helper selects nothing" {
+    # test_helper.bash is loaded only by BATS_UNIT_FILES. Enumerate this exact
+    # helper as inert rather than matching hack/*.bash: a future production
+    # helper must still hit the unclassified fail-safe until someone decides
+    # which e2e lane exercises it.
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    echo "hack/test_helper.bash" > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    [ -z "$output" ]
+    # Inert means this path contributes nothing; it must not mask a real app
+    # path beside it.
+    printf '%s\n' hack/test_helper.bash packages/apps/postgres/values.yaml > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
     [ "$output" = "postgres" ]
     rm -rf "$tmp"
@@ -789,6 +895,65 @@ assert_full_suite() {
     rm -rf "$tmp"
 }
 
+@test "a suite made only of numbered step files is discovered" {
+    # With no chainsaw-test.* in a directory, Chainsaw builds a Test from files
+    # named like 01-install.yaml (TryFindStepFiles), so that directory runs as a
+    # suite whenever the whole tree is handed to chainsaw. Listed by the
+    # chainsaw-test name alone, it was never selected.
+    tmp=$(mktemp -d)
+    script="$PWD/hack/select-e2e.sh"
+    cp -r packages/core/platform/sources "$tmp/sources"
+    mkdir -p "$tmp/tree/hack/e2e-chainsaw/alpha" "$tmp/tree/hack/e2e-chainsaw/gamma" \
+        "$tmp/tree/hack/e2e-chainsaw/delta"
+    : > "$tmp/tree/hack/e2e-chainsaw/alpha/chainsaw-test.yaml"
+    : > "$tmp/tree/hack/e2e-chainsaw/gamma/01-install.yaml"
+    : > "$tmp/tree/hack/e2e-chainsaw/gamma/01-assert.yml"
+    # Not a step file: the number has to lead the name.
+    : > "$tmp/tree/hack/e2e-chainsaw/delta/install-01.yaml"
+    # Nor is a name with no number at all.
+    : > "$tmp/tree/hack/e2e-chainsaw/delta/-install.yaml"
+    # Not a step file either: Chainsaw skips directories. It keeps a symlink,
+    # though, because a symlink's directory entry is not a directory.
+    mkdir -p "$tmp/tree/hack/e2e-chainsaw/theta/01-x.yaml" "$tmp/tree/hack/e2e-chainsaw/iota" \
+        "$tmp/tree/hack/e2e-chainsaw/kappa"
+    ln -s ../alpha/chainsaw-test.yaml "$tmp/tree/hack/e2e-chainsaw/iota/01-link.yaml"
+    # Step files spelled .yml alone make a suite too.
+    : > "$tmp/tree/hack/e2e-chainsaw/kappa/01-install.yml"
+    # A directory named chainsaw-test.yaml is still read by Chainsaw, which
+    # then fails loudly, so its suite stays listed.
+    mkdir -p "$tmp/tree/hack/e2e-chainsaw/lambda/chainsaw-test.yaml" \
+        "$tmp/tree/hack/e2e-chainsaw/mu/chainsaw-test.yml"
+    echo go.mod > "$tmp/diff"
+    output=$(cd "$tmp/tree" && "$script" "$tmp/diff" "$tmp/sources" 2>/dev/null)
+    assert_selection "the full suite must include a step-file suite" "$output" "alpha gamma iota kappa lambda mu"
+    echo hack/e2e-chainsaw/gamma/01-install.yaml > "$tmp/diff"
+    output=$(cd "$tmp/tree" && "$script" "$tmp/diff" "$tmp/sources")
+    assert_selection "a per-suite edit must select a step-file suite" "$output" "gamma"
+    rm -rf "$tmp"
+}
+
+@test "a suite nested below a top-level directory is discovered" {
+    # Chainsaw walks every directory under the path it is given, so a test in
+    # hack/e2e-chainsaw/<dir>/<sub>/ runs whenever <dir> is handed to chainsaw,
+    # with or without a test of its own at the top. Read off the top level
+    # alone, <dir> was never listed, so even the full suite left it out.
+    tmp=$(mktemp -d)
+    script="$PWD/hack/select-e2e.sh"
+    cp -r packages/core/platform/sources "$tmp/sources"
+    mkdir -p "$tmp/tree/hack/e2e-chainsaw/alpha" "$tmp/tree/hack/e2e-chainsaw/epsilon/cases" \
+        "$tmp/tree/hack/e2e-chainsaw/eta/cases/deep"
+    : > "$tmp/tree/hack/e2e-chainsaw/alpha/chainsaw-test.yaml"
+    : > "$tmp/tree/hack/e2e-chainsaw/epsilon/cases/chainsaw-test.yml"
+    : > "$tmp/tree/hack/e2e-chainsaw/eta/cases/deep/02-apply.yaml"
+    echo go.mod > "$tmp/diff"
+    output=$(cd "$tmp/tree" && "$script" "$tmp/diff" "$tmp/sources" 2>/dev/null)
+    assert_selection "the full suite must include a nested suite" "$output" "alpha epsilon eta"
+    echo hack/e2e-chainsaw/eta/cases/deep/02-apply.yaml > "$tmp/diff"
+    output=$(cd "$tmp/tree" && "$script" "$tmp/diff" "$tmp/sources")
+    assert_selection "an edit to a nested suite must select its top-level directory" "$output" "eta"
+    rm -rf "$tmp"
+}
+
 @test "an unterminated last line is still classified" {
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
@@ -874,14 +1039,19 @@ assert_full_suite() {
 }
 
 @test "a path owned by several sources counts as covered if any one is" {
-    # system/postgres-operator belongs to two PackageSources: cozystack.monitoring,
-    # which reaches no runnable suite, and cozystack.postgres-operator, which
-    # reaches postgres-application and harbor-application (Harbor uses postgres as
-    # its backing DB). Coverage is decided over the path's sources together, which
-    # is why the unit is the path and not the source — deciding per source would
-    # escalate on the monitoring half and run everything for every change here.
+    # system/postgres-operator belongs to two PackageSources: cozystack.monitoring
+    # and cozystack.postgres-operator, which reaches postgres-application,
+    # harbor-application (Harbor uses postgres as its backing DB),
+    # monitoring-application, and keycloak, which maps to the suites driving
+    # Keycloak clients. Coverage is decided over the path's sources
+    # together, which is why the unit is the path and not the source — deciding
+    # per source would escalate on a half that reaches nothing and run everything
+    # for every change here. cozystack.monitoring maps to the monitoring
+    # suite by name, so it is renamed below to a source that reaches no suite,
+    # which is the half this test needs.
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
+    yq -i '.metadata.name = "cozystack.monitoring-stack"' "$tmp/sources/monitoring.yaml"
     # Guard the premise. Filter outside yq: a trailing `| $n` re-emits the
     # binding whether or not the select() matched, so counting that way returns
     # every source in the graph and can never fail. Route the yq output through
@@ -893,7 +1063,7 @@ assert_full_suite() {
     [ "$owners" -ge 2 ]
     echo "packages/system/postgres-operator/values.yaml" > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
-    [ "$output" = "harbor postgres" ]
+    [ "$output" = "harbor kubernetes-latest monitoring postgres" ]
     rm -rf "$tmp"
 }
 
@@ -921,17 +1091,61 @@ assert_full_suite() {
     # ingress application, and tenant Kubernetes clusters. The gateway suite
     # owns the host-cluster Ingress admission regression, while the two
     # Kubernetes suites cover the copies installed inside tenant clusters --
-    # two, not four, since the OIDC pair was folded into kubernetes-latest.
+    # two, not four, since the OIDC pair was folded into kubernetes-latest --
+    # and computeplane covers the copy its module pins inside its cluster.
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
     echo "packages/system/ingress-nginx/templates/admission-webhook-egress-policy.yaml" > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
     assert_selection "an ingress-nginx change must exercise every installed copy" \
-        "$output" "gateway kubernetes-latest kubernetes-previous"
+        "$output" "computeplane gateway kubernetes-latest kubernetes-previous"
     rm -rf "$tmp"
 }
 
-@test "an etcd-operator change selects the etcd suite, not the whole run" {
+@test "a kubernetes-nodes pool chart change selects computeplane and both kubernetes suites" {
+    # apps/kubernetes-nodes belongs to kubernetes-nodes-application and to
+    # computeplane-application. The kubernetes suites create KubernetesNodes
+    # natively and computeplane renders pools through its module, so a pool
+    # chart change has to reach all three, not only the source that happens
+    # to have a suite of its own name.
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    echo "packages/apps/kubernetes-nodes/values.yaml" > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    assert_selection "a pool chart change must exercise native and module pools" \
+        "$output" "computeplane kubernetes-latest kubernetes-previous"
+    rm -rf "$tmp"
+}
+
+@test "a kubernetes-nodes-rd change selects computeplane and both kubernetes suites" {
+    # kubernetes-nodes-rd ships only in kubernetes-nodes-application, which
+    # maps to the same three suites as the pool chart it registers.
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    echo "packages/system/kubernetes-nodes-rd/cozyrds/kubernetes-nodes.yaml" > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    assert_selection "a kubernetes-nodes-rd change must exercise native and module pools" \
+        "$output" "computeplane kubernetes-latest kubernetes-previous"
+    rm -rf "$tmp"
+}
+
+@test "a keycloak change selects both suites that drive Keycloak clients" {
+    # monitoring and kubernetes-latest both create a KeycloakClient and assert
+    # it is removed again, which goes through the operator's finalizer. Only
+    # monitoring-application declares the keycloak-operator edge, so the graph
+    # alone reaches monitoring and drops the tenant Kubernetes OIDC lifecycle.
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    for path in packages/system/keycloak/values.yaml packages/system/keycloak-operator/values.yaml; do
+        echo "$path" > "$tmp/diff"
+        output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+        assert_selection "a change to $path must run every Keycloak client lifecycle" \
+            "$output" "kubernetes-latest monitoring"
+    done
+    rm -rf "$tmp"
+}
+
+@test "an etcd-operator change selects the suites that run an etcd, not the whole run" {
     # cozystack.etcd-operator reached no runnable suite, so every change to the
     # operator ran all 21 -- 5 of the last 150 merged pull requests. The suite
     # exists and the app genuinely needs the operator (extra/etcd renders kind:
@@ -939,6 +1153,8 @@ assert_full_suite() {
     # was the dependsOn edge that makes the app reachable from it. Both operator
     # components are asserted: the reverse walk starts from whichever
     # PackageSource owns the changed path, and the CRDs sit in the same source.
+    # Every tenant Kubernetes cluster renders an EtcdCluster of its own as well,
+    # so the kubernetes-application edge brings in the suites that create one.
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
     # Guard the premise: without the edge this passes for the wrong reason,
@@ -948,8 +1164,8 @@ assert_full_suite() {
         packages/system/etcd-operator-crds/templates/etcd-clusters.yaml; do
         echo "$path" > "$tmp/diff"
         output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
-        assert_selection "an etcd-operator change must select only the etcd suite" \
-            "$output" "etcd"
+        assert_selection "an etcd-operator change must select the etcd and tenant Kubernetes suites" \
+            "$output" "computeplane etcd kubernetes-latest kubernetes-previous"
     done
     rm -rf "$tmp"
 }
@@ -991,36 +1207,63 @@ assert_full_suite() {
     rm -rf "$tmp"
 }
 
-@test "every suite round-trips between the two mapping tables" {
+@test "every suite owner round-trips through selection and install closure" {
     # select-install.sh maps a suite to the PackageSource that installs it, and
     # select-e2e.sh must map that source back to the suite. A suite that does
-    # not round-trip is unreachable from its own package, so every change to it
-    # escalates to the full run — which is how the kuberture and securitygroup
-    # entries came to be missing in the first place. Pinning the property rather
-    # than those two names is what stops the next off-convention source
-    # repeating it silently.
+    # not round-trip is unreachable from its own package. Exercise the actual
+    # scripts as well as the two mapping functions so a full-suite fallback or
+    # a closure that happens to contain a baseline source cannot pass vacuously.
     eval "$(sed -n '/^src_to_suites()/,/^}/p' hack/select-e2e.sh)"
     eval "$(sed -n '/^suite_to_source()/,/^}/p' hack/select-install.sh)"
     # suite_to_source falls back to probing the graph for a source of that name,
     # and reads it from NODES, which its own script builds before calling it.
     NODES=$(yq -rN '.metadata.name' packages/core/platform/sources/*.yaml | sort -u)
+    tmp=$(mktemp -d)
     for suite in $(full_suite_list | tr ' ' '\n'); do
-        src=$(suite_to_source "$suite")
-        if [ -z "$src" ]; then
+        owners=$(suite_to_source "$suite")
+        if [ -z "$owners" ]; then
             echo "suite '$suite' has no source in select-install.sh's suite_to_source" >&2
             exit 1
         fi
-        if ! src_to_suites "${src#cozystack.}" | tr ' ' '\n' | grep -Fxq "$suite"; then
-            echo "suite '$suite' maps to $src, which select-e2e.sh maps back to '$(src_to_suites "${src#cozystack.}")'" >&2
-            exit 1
-        fi
+        for src in $owners; do
+            if ! src_to_suites "${src#cozystack.}" | tr ' ' '\n' | grep -Fxq "$suite"; then
+                echo "suite '$suite' maps to $src, which select-e2e.sh maps back to '$(src_to_suites "${src#cozystack.}")'" >&2
+                exit 1
+            fi
+
+            source_file="packages/core/platform/sources/${src#cozystack.}.yaml"
+            component_path=$(yq -r '.spec.variants[].components[]?.path | select(. != null)' "$source_file" | sed -n '1p')
+            component_path="packages/$component_path"
+            files=$(find "$component_path" -type f ! -name '*.md')
+            changed=$(printf '%s\n' "$files" | sort | sed -n '1p')
+            if [ -z "$changed" ]; then
+                echo "suite owner '$src' has no real component file for the selector matrix" >&2
+                exit 1
+            fi
+            printf '%s\n' "$changed" > "$tmp/diff"
+            selected=$(hack/select-e2e.sh "$tmp/diff")
+            if [ "$selected" = "$(full_suite_list)" ]; then
+                echo "owner '$src' reached '$suite' only through full-suite fallback for $changed" >&2
+                exit 1
+            fi
+            if ! printf '%s\n' "$selected" | tr ' ' '\n' | grep -Fxq "$suite"; then
+                echo "owner '$src' did not select its suite '$suite' for $changed: $selected" >&2
+                exit 1
+            fi
+            closure=$(hack/select-install.sh "$selected")
+            if ! printf '%s\n' "$closure" | tr ' ' '\n' | grep -Fxq "$src"; then
+                echo "selection '$selected' does not install owner '$src' for suite '$suite'" >&2
+                exit 1
+            fi
+        done
     done
+    rm -rf "$tmp"
 }
 
 @test "an edit to a non-suite directory under e2e-chainsaw escalates on its own account" {
-    # Only a switched-off suite is ignorable. Shared material next to _lib/, or
-    # a suite nested deeper than the depth-2 scan looks, is invisible to
-    # all_apps, and selecting nothing for it would skip E2E outright.
+    # Only a switched-off suite is ignorable. Shared material next to _lib/ is
+    # invisible to all_apps, and selecting nothing for it would skip E2E
+    # outright.
     #
     # The mixed diff is the regression pin. When the name was left for the final
     # intersection to drop, the path escalated alone, through the empty-selection

@@ -19,7 +19,7 @@
       ]
     },
     "domainFilters": {
-      "description": "List of domains this external-dns instance can manage.",
+      "description": "List of domains this external-dns instance can manage. Each must be a DNS name such as `example.com`, optionally with a leading or trailing dot.",
       "type": "array",
       "default": [],
       "items": {
@@ -37,7 +37,7 @@
       ]
     },
     "extraArgs": {
-      "description": "Extra arguments for external-dns.",
+      "description": "Extra arguments for external-dns, each passed to it as written.",
       "type": "array",
       "default": [],
       "items": {
@@ -50,7 +50,7 @@
       "default": false
     },
     "annotationPrefix": {
-      "description": "Custom annotation prefix for external-dns (useful for running multiple instances).",
+      "description": "Custom annotation prefix for external-dns (useful for running multiple instances): a DNS name followed by `/`, such as `dns.example.com/`.",
       "type": "string",
       "default": ""
     },
@@ -228,6 +228,12 @@
         "xlarge",
         "2xlarge"
       ]
+    },
+    "schedulingClass": {
+      "description": "Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.",
+      "type": "string",
+      "default": "",
+      "maxLength": 63
     }
   }
 }

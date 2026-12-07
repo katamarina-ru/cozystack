@@ -1,0 +1,23 @@
+metallb-iad:
+  # Cozystack runs MetalLB in cozy-metallb, not the chart's upstream default of
+  # metallb-system; classes name their IPAddressPool in this namespace.
+  metallbNamespace: cozy-metallb
+  # Same digest pin as packages/system/address-controller; bump in lockstep
+  # with METALLB_IAD_REF in the Makefile.
+  image: ghcr.io/cozystack/metallb-iad:0.3.0@sha256:f4b2484b28432172ee5b1037805be4fd1ba4c6d80a9d21d7869f4cba7eae6530
+  # Reserve MetalLB's pool, pin and sharing inputs on tenant Services to the
+  # driver. A tenant that could set them could steer MetalLB at an address
+  # reserved for someone else. Every tenant namespace, tenant-root included,
+  # and nothing else carries namespace.cozystack.io/host, so platform
+  # components that set these fields in cozy-* namespaces are unaffected.
+  admissionPolicy:
+    enabled: true
+    namespaceSelector:
+      matchExpressions:
+      - key: namespace.cozystack.io/host
+        operator: Exists
+    # A values list replaces the chart's defaults rather than extending them.
+    allowedGroups:
+    - system:masters
+    - kubeadm:cluster-admins
+    - cozystack-cluster-admin

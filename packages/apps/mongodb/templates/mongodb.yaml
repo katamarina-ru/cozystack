@@ -1,6 +1,6 @@
 {{- $clusterDomain := (index .Values._cluster "cluster-domain") | default "cozy.local" }}
 {{- if and .Values.backup.useSystemBucket (not .Values.backup.enabled) }}
-{{- fail "mongodb: backup.useSystemBucket=true requires backup.enabled=true: the percona-backup-mongodb agents only run when backups are enabled, so this combination renders a cluster that can never service a BackupJob. Set backup.enabled=true (or drop useSystemBucket). See docs/operations/backup-classes.md." }}
+{{- fail "mongodb: backup.useSystemBucket=true requires backup.enabled=true: the percona-backup-mongodb agents only run when backups are enabled, so this combination renders a cluster that can never service a BackupJob. Set backup.enabled=true (or drop useSystemBucket). See https://cozystack.io/docs/v1/operations/services/backup-classes/." }}
 {{- end }}
 {{- /*
 TLS IMPLEMENTATION NOTE — operator-managed cert-manager chain
@@ -91,24 +91,24 @@ spec:
       enabled: true
     {{- if .Values.sharding }}
     configsvrReplSet:
-      size: {{ .Values.shardingConfig.configServers }}
+      size: {{ .Values.shardingConfig.configServers | int }}
       resources: {{- include "cozy-lib.resources.defaultingSanitize" (list .Values.resourcesPreset .Values.resources $) | nindent 8 }}
       volumeSpec:
         persistentVolumeClaim:
           {{- with .Values.storageClass }}
-          storageClassName: {{ . }}
+          storageClassName: {{ . | quote }}
           {{- end }}
           accessModes:
             - ReadWriteOnce
           resources:
             requests:
-              storage: {{ .Values.shardingConfig.configServerSize }}
+              storage: {{ .Values.shardingConfig.configServerSize | quote }}
       affinity:
         antiAffinityTopologyKey: kubernetes.io/hostname
       podDisruptionBudget:
         maxUnavailable: 1
     mongos:
-      size: {{ .Values.shardingConfig.mongos }}
+      size: {{ .Values.shardingConfig.mongos | int }}
       resources: {{- include "cozy-lib.resources.defaultingSanitize" (list .Values.resourcesPreset .Values.resources $) | nindent 8 }}
       affinity:
         antiAffinityTopologyKey: kubernetes.io/hostname
@@ -121,19 +121,19 @@ spec:
   replsets:
     {{- if .Values.sharding }}
     {{- range .Values.shardingConfig.shards }}
-    - name: {{ .name }}
-      size: {{ .replicas }}
+    - name: {{ .name | quote }}
+      size: {{ .replicas | int }}
       resources: {{- include "cozy-lib.resources.defaultingSanitize" (list $.Values.resourcesPreset $.Values.resources $) | nindent 8 }}
       volumeSpec:
         persistentVolumeClaim:
           {{- with $.Values.storageClass }}
-          storageClassName: {{ . }}
+          storageClassName: {{ . | quote }}
           {{- end }}
           accessModes:
             - ReadWriteOnce
           resources:
             requests:
-              storage: {{ .size }}
+              storage: {{ .size | quote }}
       affinity:
         antiAffinityTopologyKey: kubernetes.io/hostname
       podDisruptionBudget:
@@ -141,18 +141,18 @@ spec:
     {{- end }}
     {{- else }}
     - name: rs0
-      size: {{ .Values.replicas }}
+      size: {{ .Values.replicas | int }}
       resources: {{- include "cozy-lib.resources.defaultingSanitize" (list .Values.resourcesPreset .Values.resources $) | nindent 8 }}
       volumeSpec:
         persistentVolumeClaim:
           {{- with .Values.storageClass }}
-          storageClassName: {{ . }}
+          storageClassName: {{ . | quote }}
           {{- end }}
           accessModes:
             - ReadWriteOnce
           resources:
             requests:
-              storage: {{ .Values.size }}
+              storage: {{ .Values.size | quote }}
       affinity:
         antiAffinityTopologyKey: kubernetes.io/hostname
       podDisruptionBudget:
@@ -191,6 +191,13 @@ spec:
       {{- end }}
     {{- end }}
 
+  {{- /* MongoDB's own rule for a database name: none of / \ . " $, no space,
+         NUL or other control character, fewer than 64 characters. */}}
+  {{- range $dbname, $_ := .Values.databases }}
+  {{- if not (regexMatch `^[^/\\. "$\p{Cc}]{1,63}$` $dbname) }}
+  {{- fail (printf "invalid database name %q: a database name must be 1 to 63 characters and must not contain /, \\, ., \", $, a space or a control character" $dbname) }}
+  {{- end }}
+  {{- end }}
   {{- if .Values.users }}
   {{- /* Build a map of username -> list of roles from databases config */}}
   {{- $userRoles := dict }}
@@ -207,24 +214,45 @@ spec:
       {{- $_ := set $userRoles $user $roles }}
     {{- end }}
   {{- end }}
+  {{- /*
+    Each user reads its password from the account Secret the platform keeps
+    (accounts.yaml). With the Secret missing the operator skips the user, so an
+    account nobody seeded or minted for keeps whatever password it had.
+  */}}
+  {{- include "mongodb.accountsGuard" $ }}
   users:
     {{- range $username, $user := .Values.users }}
     {{- $roles := index $userRoles $username }}
     {{- if not $roles }}
     {{- fail (printf "user '%s' is not assigned to any database role in databases.*.roles" $username) }}
     {{- end }}
-    - name: {{ $username }}
+    - name: {{ $username | quote }}
       db: admin
       passwordSecretRef:
-        name: {{ $.Release.Name }}-user-{{ $username }}
+        name: {{ include "mongodb.accountSecret" (list $ $username) | quote }}
         key: password
       roles:
         {{- range $roles }}
-        - name: {{ .name }}
-          db: {{ .db }}
+        - name: {{ .name | quote }}
+          db: {{ .db | quote }}
         {{- end }}
+        - name: {{ include "mongodb.managedRole" $ }}
+          db: admin
     {{- end }}
   {{- end }}
+
+  {{- /*
+    The marker role grants nothing. It tells the users this chart declared
+    from every other user in the database, so the post-upgrade hook
+    (hooks/drop-users-job.yaml) drops a user once it leaves values, which the
+    operator never does, and leaves alone the system users and any user the
+    chart did not create. Rendered with no users too, so it outlives the last
+    one.
+  */}}
+  roles:
+    - role: {{ include "mongodb.managedRole" $ }}
+      db: admin
+      privileges: []
 
   backup:
     enabled: {{ .Values.backup.enabled | default false }}
@@ -244,9 +272,11 @@ spec:
       s3-storage:
         type: s3
         s3:
-          bucket: {{ .Values.backup.destinationPath | trimPrefix "s3://" | regexFind "^[^/]+" }}
-          prefix: {{ .Values.backup.destinationPath | trimPrefix "s3://" | splitList "/" | rest | join "/" }}
-          endpointUrl: {{ .Values.backup.endpointURL }}
+          bucket: {{ include "mongodb.backup.bucket" . | quote }}
+          {{- with include "mongodb.backup.prefix" . }}
+          prefix: {{ . | quote }}
+          {{- end }}
+          endpointUrl: {{ .Values.backup.endpointURL | quote }}
           credentialsSecret: {{ .Release.Name }}-s3-creds
           insecureSkipTLSVerify: {{ .Values.backup.insecureSkipTLSVerify | default false }}
           forcePathStyle: true
@@ -278,7 +308,7 @@ spec:
   {{- end }}
   replicas: {{ $totalReplicas }}
   {{- else }}
-  replicas: {{ .Values.replicas }}
+  replicas: {{ .Values.replicas | int }}
   {{- end }}
   minReplicas: 1
   kind: mongodb

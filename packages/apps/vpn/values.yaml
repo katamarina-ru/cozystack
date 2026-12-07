@@ -71,7 +71,9 @@ external: false
 ## @section Application-specific parameters
 ##
 
-## @param {string} host - Host used to substitute into generated URLs.
+## @param {string} host - Host used to substitute into generated URLs: a DNS name, an IPv4 address or an IPv6 address.
+## @maxLength 253
+## @pattern ^(([A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?(\.[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?)*)|[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*)?$
 host: ""
 
 ## @typedef {struct} User - User configuration.
@@ -87,3 +89,7 @@ users: {}
 
 ## @param {[]string} externalIPs - List of externalIPs for service. Optional. If not specified, will use LoadBalancer service by default.
 externalIPs: []
+
+## @param {string} schedulingClass - Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.
+## @maxLength 63
+schedulingClass: ""

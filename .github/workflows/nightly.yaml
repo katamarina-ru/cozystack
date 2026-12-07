@@ -10,7 +10,8 @@ name: Nightly
 # cozy-installer chart are re-published on GHCR so the whole install closure is
 # self-contained there. The only thing genuinely built is the Talos nocloud disk
 # (assembled from upstream profiles, independent of the registry), published as a
-# GHCR OCI artifact so a nightly is installable on real hardware, not just e2e.
+# GHCR OCI artifact so a nightly is installable on real hardware. The nightly
+# e2e does not boot it.
 #
 # No GitHub release and no api/apps/v1alpha1 Go-module tag are created — a
 # nightly is an installable artifact set on GHCR, nothing more. retention.yaml
@@ -40,7 +41,7 @@ jobs:
   #    packages artifact + installer chart on GHCR. No rebuild.
   mirror:
     name: Mirror images to GHCR
-    if: vars.NIGHTLY_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+    if: ${{ github.repository == 'cozystack/cozystack' && (vars.NIGHTLY_ENABLED == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: oracle-vm-4cpu-16gb-x86-64
     timeout-minutes: 60
     permissions:
@@ -52,18 +53,24 @@ jobs:
       packages_ref:    ${{ steps.resolve.outputs.packages_ref }}
       packages_digest: ${{ steps.publish.outputs.packages_digest }}
     steps:
-      - name: Set up toolchain (skopeo, flux, yq, helm)
+      - name: Set up flux
+        uses: fluxcd/flux2/action@04acaec6161ac4fb1a82ffafa88901c03271d34f # v2.8.6
+        with:
+          version: "2.8.6"
+      - name: Set up toolchain (skopeo, yq, helm)
         env:
-          FLUX_VERSION: "2.8.6"
+          YQ_VERSION: "4.53.3"
+          YQ_SHA256: "fa52a4e758c63d38299163fbdd1edfb4c4963247918bf9c1c5d31d84789eded4"
         run: |
           command -v skopeo >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
-          if ! flux version --client 2>/dev/null | grep -Fqx "flux: v${FLUX_VERSION}"; then
-            install_script="$(mktemp)"
-            curl -fsSL https://fluxcd.io/install.sh -o "$install_script"
-            sudo env "FLUX_VERSION=$FLUX_VERSION" bash "$install_script"
-            rm -f "$install_script"
+          if ! yq --version 2>/dev/null | grep -q "mikefarah.* version v${YQ_VERSION}\$"; then
+            yq_bin="$(mktemp)"
+            curl -fsSL -o "$yq_bin" \
+              "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64"
+            printf '%s  %s\n' "$YQ_SHA256" "$yq_bin" | sha256sum -c -
+            sudo install -m 0755 "$yq_bin" /usr/local/bin/yq
+            rm -f "$yq_bin"
           fi
-          command -v yq     >/dev/null || { sudo curl -sSL -o /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 && sudo chmod +x /usr/local/bin/yq; }
           command -v helm   >/dev/null || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
       - name: Login to registries
@@ -123,7 +130,7 @@ jobs:
           echo "Resolved main build: sha=$sha version=$version packages_ref=$packages_ref"
 
       - name: Checkout source commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.resolve.outputs.sha }}
           fetch-depth: 1
@@ -181,6 +188,7 @@ jobs:
   # ── Assemble the Talos nocloud disk from the upstream imager (no cozystack
   #    image dependency) and publish it as a GHCR OCI artifact.
   build-disk:
+    if: github.repository == 'cozystack/cozystack'
     name: Build & publish nocloud disk
     needs: [mirror]
     runs-on: oracle-vm-4cpu-16gb-x86-64
@@ -190,7 +198,7 @@ jobs:
       packages: write
     steps:
       - name: Checkout source commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.mirror.outputs.sha }}
           fetch-depth: 1
@@ -227,47 +235,44 @@ jobs:
           oras tag "${DST_REGISTRY}/cozystack-nocloud:${VERSION}" nightly
           echo "Published cozystack-nocloud:${VERSION} (+ :nightly) to GHCR."
 
-  # ── Full e2e against the published GHCR closure (chart + images + disk).
+  # ── Full e2e against the published GHCR closure (chart + images), on the
+  #    same Talos-container substrate as the PR lanes. The nodes boot the
+  #    upstream Talos image, so the nocloud disk built above is published but
+  #    not exercised here, and e2e does not wait for it.
   e2e:
+    if: github.repository == 'cozystack/cozystack'
     name: E2E (full suite)
-    needs: [mirror, build-disk]
-    # Same sandbox as the other e2e lanes: three QEMU guests at `-smp 8` commit
-    # 24 vCPU for the whole run, so the runner class has to be strictly larger,
-    # leaving the host its own cycles for QEMU's emulation and IO threads,
+    needs: [mirror]
+    # Same sandbox as the other e2e lanes: three nodes at 8 vCPU / 24 GiB each
+    # (hack/e2e-compose.yaml) commit 24 vCPU for the whole run, so the runner
+    # class has to be strictly larger, leaving the host its own cycles for
     # containerd and the runner agent. Enforced by
     # hack/sandbox-runner-headroom.bats.
     runs-on: oracle-vm-32cpu-128gb-x86-64
-    # Sized above what the tenant-Kubernetes pair can spend on a failing run, and
-    # held to one figure across every lane that runs the suite.
-    timeout-minutes: 215
+    # Covers a green full suite. It does not cover a tenant-Kubernetes suite
+    # running into its node-join deadline, so a red there can end as a
+    # cancelled job. Held to one figure across every lane that runs the suite.
+    timeout-minutes: 265
     permissions:
       contents: read
       packages: read
     steps:
       - name: Checkout source commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.mirror.outputs.sha }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Set up toolchain (flux, oras)
-        env:
-          FLUX_VERSION: "2.8.6"
-        run: |
-          if ! flux version --client 2>/dev/null | grep -Fqx "flux: v${FLUX_VERSION}"; then
-            install_script="$(mktemp)"
-            curl -fsSL https://fluxcd.io/install.sh -o "$install_script"
-            sudo env "FLUX_VERSION=$FLUX_VERSION" bash "$install_script"
-            rm -f "$install_script"
-          fi
-          command -v oras >/dev/null || { curl -fsSL https://github.com/oras-project/oras/releases/download/v1.2.0/oras_1.2.0_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin oras; }
+      - name: Set up flux
+        uses: fluxcd/flux2/action@04acaec6161ac4fb1a82ffafa88901c03271d34f # v2.8.6
+        with:
+          version: "2.8.6"
       - name: Login to GHCR
         env:
           GHCR_USER:  ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$GHCR_TOKEN" | docker login "${DST_REGISTRY%%/*}" -u "$GHCR_USER" --password-stdin
-          echo "$GHCR_TOKEN" | oras login  "${DST_REGISTRY%%/*}" -u "$GHCR_USER" --password-stdin
 
       # Overlay the GHCR-rewritten tree (operator image, .e2e.image and every
       # component now point at GHCR), then pin the installer chart to the GHCR
@@ -286,27 +291,49 @@ jobs:
           yq -i ".cozystackOperator.platformSourceUrl = \"oci://${DST_REGISTRY}/cozystack-packages\"" packages/core/installer/values.yaml
           yq -i ".cozystackOperator.platformSourceRef = \"digest=${PACKAGES_DIGEST}\"" packages/core/installer/values.yaml
 
-      - name: Fetch nocloud disk from GHCR
-        env:
-          VERSION: ${{ needs.mirror.outputs.version }}
-        run: |
-          set -eu
-          mkdir -p _out/assets
-          oras pull "${DST_REGISTRY}/cozystack-nocloud:${VERSION}" --output _out/assets
-
       - name: Set sandbox ID
         run: echo "SANDBOX_NAME=cozy-e2e-sandbox-$(echo "${GITHUB_REPOSITORY}:${GITHUB_WORKFLOW}:${GITHUB_REF}" | sha256sum | cut -c1-10)" >> "$GITHUB_ENV"
+
+      # Talos cannot load kernel modules in container mode, so the nodes get
+      # exactly what this host has loaded. Why each module, and why failing
+      # here is better than an hour later: the same step in pull-requests.yaml.
+      - name: Prepare container-lane host
+        run: |
+          set -eu
+          for m in openvswitch zfs; do
+            grep -q "^${m} " /proc/modules && continue
+            if [ "${m}" = zfs ]; then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zfsutils-linux
+            fi
+            sudo modprobe "${m}" || echo "${m}: modprobe failed"
+          done
+          missing=''
+          for m in openvswitch zfs; do
+            grep -q "^${m} " /proc/modules || missing="${missing} ${m}"
+          done
+          if [ -n "${missing}" ]; then
+            echo "::error title=container-lane host::kernel module(s) could not be loaded:${missing}"
+            exit 1
+          fi
 
       - name: Prepare environment
         run: |
           attempt=0
-          until make SANDBOX_NAME=$SANDBOX_NAME prepare-env; do
+          until make SANDBOX_NAME="$SANDBOX_NAME" prepare-env-container; do
             attempt=$((attempt + 1))
             if [ $attempt -ge 3 ]; then echo "Attempt $attempt failed, exiting..."; exit 1; fi
             echo "Attempt $attempt failed, retrying..."
+            make -C packages/core/testing SANDBOX_NAME="$SANDBOX_NAME" delete-cluster-container || true
           done
 
       - name: Install Cozystack into sandbox
+        env:
+          # No ARP VIP in container mode: .11 is a plain control-plane node.
+          COZY_APISERVER_ENDPOINT: https://192.168.123.11:6443
+          # The nodes share the runner kernel and cannot load DRBD.
+          COZY_LINSTOR_DRBD_ENABLED: "false"
+          COZY_E2E_STORAGE_CLASS: local
         run: |
           if ! make -C packages/core/testing SANDBOX_NAME=$SANDBOX_NAME install-cozystack; then
             echo "❌ Install failed (no retry — diagnostics below)"
@@ -330,6 +357,8 @@ jobs:
       # Always the FULL app suite — a nightly has no diff to scope against, so
       # Test Impact Analysis does not apply (empty CHAINSAW_SUITES = whole suite).
       - name: Run E2E tests (full suite)
+        env:
+          COZY_E2E_STORAGE_CLASS: local
         run: |
           if ! make -C packages/core/testing SANDBOX_NAME=$SANDBOX_NAME test-chainsaw CHAINSAW_SUITES=""; then
             echo "❌ Chainsaw E2E failed (see the assertion diffs or LEAKED-PODS lines above and diagnostics below)"
@@ -352,13 +381,13 @@ jobs:
 
       - name: Upload chainsaw report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chainsaw-report
           path: _out/chainsaw-report.xml
           if-no-files-found: ignore
 
-      # A ceiling of its own, not the job's 215 minutes. `Upload cozyreport.tgz`
+      # A ceiling of its own, not the job's 265 minutes. `Upload cozyreport.tgz`
       # is the next step and the collector writes its tarball at the very end of
       # its run, so a read that never returns spends what is left of the job
       # budget, the job is cancelled, and the upload never runs -- the artifact
@@ -391,12 +420,16 @@ jobs:
 
       - name: Upload cozyreport.tgz
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cozyreport
           path: _out/cozyreport.tgz
           if-no-files-found: warn
 
+      # The compose project owns the nodes and the zpools outlive it, so both
+      # halves go, in this order.
       - name: Tear down sandbox
         if: always()
-        run: make -C packages/core/testing SANDBOX_NAME=$SANDBOX_NAME delete || true
+        run: |
+          make -C packages/core/testing SANDBOX_NAME="$SANDBOX_NAME" delete-cluster-container || true
+          make -C packages/core/testing SANDBOX_NAME="$SANDBOX_NAME" delete || true

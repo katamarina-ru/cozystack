@@ -4,8 +4,8 @@
   Naming — the identity unit is the Monitoring release, so the clientId
   and the audience scope are `<namespace>-<release>` prefixed. That
   gives:
-    tenant-foo/monitoring        (per-tenant Grafana in tenant-foo ns)
-    cozy-monitoring/monitoring-system  (platform Grafana in cozy-monitoring ns)
+    tenant-foo/monitoring-system   (per-tenant Grafana in tenant-foo ns)
+    tenant-root/monitoring-system  (platform Grafana in the tenant-root ns)
   A token minted for one instance is rejected by the other's Grafana
   because the per-cluster audience scope binds `id_token.aud` to the
   clientId — same isolation primitive as the tenant kube-apiserver PR
@@ -45,7 +45,8 @@
 {{- define "monitoring.oidc.systemIssuerURL" -}}
 {{- $host := index .Values._cluster "root-host" -}}
 {{- $realm := index .Values._cluster "oidc-realm-name" | default "cozy" | toString -}}
-{{- printf "https://keycloak.%s/realms/%s" $host $realm -}}
+{{- $keycloakHost := index .Values._cluster "keycloak-host" | default (printf "keycloak.%s" $host) -}}
+{{- printf "https://%s/realms/%s" $keycloakHost $realm -}}
 {{- end -}}
 
 {{- /*
@@ -291,15 +292,18 @@
   every template of one render shares.
 */ -}}
 {{- define "monitoring.tracingCentralPassword" -}}
-{{- if not (hasKey .Values "_tracingCentralPassword") -}}
+{{- $ctx := index . 0 -}}
+{{- $secret := index . 1 -}}
+{{- $key := printf "_tracingCentralPassword_%s" $secret -}}
+{{- if not (hasKey $ctx.Values $key) -}}
 {{-   $password := "" -}}
-{{-   with (index (lookup "v1" "Secret" .Release.Namespace "traces-central-credentials") "data") -}}
+{{-   with (index (lookup "v1" "Secret" $ctx.Release.Namespace $secret) "data") -}}
 {{-     with .password }}{{ $password = b64dec . }}{{ end -}}
 {{-   end -}}
 {{-   if not $password }}{{ $password = randAlphaNum 32 }}{{ end -}}
-{{-   $_ := set .Values "_tracingCentralPassword" $password -}}
+{{-   $_ := set $ctx.Values $key $password -}}
 {{- end -}}
-{{- index .Values "_tracingCentralPassword" -}}
+{{- index $ctx.Values $key -}}
 {{- end -}}
 
 {{- /* tenant-root hosts the shared store only when it opts in with
@@ -323,4 +327,13 @@
 */ -}}
 {{- define "monitoring.tracingCentral" -}}
 {{- if and (ne .Release.Namespace "tenant-root") (eq (toString (dig "tracingCentral" false (.Values._namespace | default dict))) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{- /*
+  Alertmanager replica count. vmalert lists each replica as its own
+  notifier from the same number, because the Alertmanager cluster only
+  deduplicates notifications when every replica receives every alert.
+*/}}
+{{- define "monitoring.alertmanager.replicas" -}}
+3
 {{- end -}}

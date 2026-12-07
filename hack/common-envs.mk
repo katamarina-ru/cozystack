@@ -18,7 +18,7 @@ CACHE_REGISTRY ?= $(REGISTRY)
 # that does not collide between concurrent builds:
 #   * pull-requests.yaml -> pr-<N>-<sha>
 #   * tags.yaml          -> <ref_name>           (e.g. v1.5.0)
-#   * local              -> dev                  (with PUSH=0 by default)
+#   * local              -> dev                  (pushes unless PUSH=0; LOAD=1 defaults PUSH to 0)
 IMAGE_TAG ?= dev
 
 # Opt-in extra tags. Workflows set these explicitly; defaults are off so a
@@ -34,8 +34,13 @@ PUBLISH_FLOATING  ?= 0
 # never race on the cache manifest (the 409 collisions PR #2711 fixed for tags).
 WRITE_CACHE ?= 0
 
-PUSH := 1
-LOAD := 0
+# Environment and command line both override these, and an empty value from
+# either counts as unset. A variable set on the make command line skips a plain
+# assignment, so without `override` an empty PUSH= or LOAD= would reach buildx
+# as an empty flag. LOAD=1 loads into the local docker store, so PUSH follows it
+# to 0 unless PUSH is set too.
+override LOAD := $(or $(strip $(LOAD)),0)
+override PUSH := $(or $(strip $(PUSH)),$(if $(filter 1,$(LOAD)),0,1))
 
 # OCI_EXPORT_DIR: when set, build every image to a per-image OCI archive
 # (<dir>/<name>.oci.tar) instead of pushing or loading it. Fork PRs use this:
@@ -46,11 +51,12 @@ LOAD := 0
 # regardless of output type, so the values.yaml/.tag refs baked during this
 # build match exactly what the privileged run pushes. Setting it forces
 # PUSH/LOAD off so buildx emits only the archive — a `--push` alongside the OCI
-# --output would attempt an anonymous push and die with `denied` (#3257).
+# --output would attempt an anonymous push and die with `denied` (#3257). The
+# `override` keeps that true for a PUSH=1 or LOAD=1 on the make command line.
 OCI_EXPORT_DIR ?=
 ifneq ($(strip $(OCI_EXPORT_DIR)),)
-    PUSH := 0
-    LOAD := 0
+    override PUSH := 0
+    override LOAD := 0
 endif
 
 BUILDER ?=
@@ -63,15 +69,29 @@ PLATFORM ?= $(if $(filter 1,$(LOAD)),,$(DEFAULT_PLATFORMS))
 BUILDX_EXTRA_ARGS ?=
 COZYSTACK_VERSION = $(patsubst v%,%,$(shell git describe --tags --match 'v*'))
 
-# SBOM=1 attaches a CycloneDX SBOM as a buildx build attestation (--sbom=true).
-# Requires the docker-container buildx driver and registry referrers/attestation
-# support. Kept OFF by default until an OCIR referrers/attestation probe confirms
-# support — otherwise the attestation push fails the build. See #2937.
+# SBOM=1 attaches an SPDX SBOM and a SLSA provenance statement to every image
+# as BuildKit attestations, in one attestation manifest per platform. The
+# pushed ref then names an index of the image and that manifest, not the image
+# itself, which hack/stitch-multiarch.sh and hack/verify-multiarch.sh both
+# handle. Attestations need the docker-container buildx driver. The scanner is
+# pinned by digest like every other build input, where --sbom=true would pull
+# a floating tag. Renovate bumps the version and the digest together, through
+# the manager in .github/renovate.json that reads the SBOM_SCANNER line below.
+#
+# The provenance is mode=min: build times, the build platform, the frontend
+# and BuildKit version, nothing of the build arguments or secrets, so it can
+# ride every release image. Without SBOM=1 provenance stays off: the default
+# docker driver cannot attach it, and it would turn every PR image into an
+# index for nothing that reads it.
 SBOM ?= 0
+SBOM_SCANNER ?= docker.io/docker/buildkit-syft-scanner:1.12.0@sha256:ae4f3b554449e7e25548e7d8ccc029d17357348e30c6e3df01b92bc93654d6a9
+# Variables, because the commas would split the arguments of $(if) below.
+SBOM_ATTEST := --attest type=sbom,generator=$(SBOM_SCANNER)
+PROVENANCE_ATTEST := --attest type=provenance,mode=min
 
-BUILDX_ARGS := --provenance=false --push=$(PUSH) --load=$(LOAD) \
+BUILDX_ARGS := --push=$(PUSH) --load=$(LOAD) \
   --label org.opencontainers.image.source=https://github.com/cozystack/cozystack \
-  $(if $(filter 1,$(SBOM)),--sbom=true) \
+  $(if $(filter 1,$(SBOM)),$(SBOM_ATTEST) $(PROVENANCE_ATTEST),--provenance=false) \
   $(if $(strip $(BUILDER)),--builder=$(BUILDER)) \
   $(if $(strip $(PLATFORM)),--platform=$(PLATFORM)) \
   $(BUILDX_EXTRA_ARGS)
@@ -116,31 +136,47 @@ oci-output = $(if $(strip $(OCI_EXPORT_DIR)), --output type=oci$(comma)dest=$(OC
 # line. hack/stitch-multiarch.sh moves exactly those tags onto the multi-arch
 # index; no ref in the tree names a versioned tag, so this is how it learns
 # one was pushed. The append happens when the recipe is expanded, `make -n`
-# included, and is skipped under OCI_EXPORT_DIR, which pushes nothing.
+# included, and is skipped when the build pushes nothing (PUSH other than 1, or
+# OCI_EXPORT_DIR).
 image-tag-refs = $(REGISTRY)/$(1):$(IMAGE_TAG)$(if $(strip $(OCI_EXPORT_DIR)),,$(if $(filter 1,$(PUBLISH_VERSIONED)),$(if $(filter-out $(IMAGE_TAG),$(strip $(2))), $(REGISTRY)/$(1):$(strip $(2))))$(if $(filter 1,$(PUBLISH_FLOATING)), $(REGISTRY)/$(1):latest))
 
 define image-tags
-$(foreach r,$(call image-tag-refs,$(1),$(2)),--tag $(r))$(call oci-output,$(1))$(if $(and $(strip $(PUSHED_TAGS_LOG)),$(if $(strip $(OCI_EXPORT_DIR)),,1)),$(shell printf '%s\n' $(call image-tag-refs,$(1),$(2)) >>'$(PUSHED_TAGS_LOG)'))
+$(foreach r,$(call image-tag-refs,$(1),$(2)),--tag $(r))$(call oci-output,$(1))$(if $(and $(strip $(PUSHED_TAGS_LOG)),$(filter 1,$(PUSH)),$(if $(strip $(OCI_EXPORT_DIR)),,1)),$(shell printf '%s\n' $(call image-tag-refs,$(1),$(2)) >>'$(PUSHED_TAGS_LOG)'))
 endef
 
-# cache-args <image-name> [<cache-tag>]
+# cache-args <image-name>
 # Expands to buildx cache flags for one image:
 #   --cache-from is always emitted (a missing cache 404s harmlessly -> cold build)
 #   --cache-to is emitted only when WRITE_CACHE=1 (main/release), writing mode=max
 #     so ALL stages are cached -- including the multistage `builder` layers that
 #     `--cache-to type=inline` could never export. oci-mediatypes + image-manifest
 #     keep the cache manifest portable across registries (OCIR/ghcr/ECR).
-# <cache-tag> defaults to $(CACHE_TAG); pass an explicit tag for images that build
-# a distinct artifact per loop iteration (e.g. ubuntu-container-disk per k8s ver).
+#     ignore-error: OCIR refuses a blob upload now and then, and a lost cache
+#     write should cost the next build time, not fail this one.
 # CACHE_TAG lets a build for another platform keep a cache of its own
 # (buildcache-arm64) instead of overwriting the amd64 one with every write.
+# CACHE_FROM_TAGS lists every cache a build imports; a release line imports its
+# own as well as main's, since main's Dockerfiles drift away from the line's.
 # $(comma) (defined above) escapes the literal commas in the --cache-to value so
 # make does not mis-parse them as $(if ...) argument separators.
 CACHE_TAG ?= buildcache
-cache-args = --cache-from type=registry,ref=$(CACHE_REGISTRY)/$(1):$(if $(2),$(2),$(CACHE_TAG))$(if $(filter 1,$(WRITE_CACHE)), --cache-to type=registry$(comma)ref=$(CACHE_REGISTRY)/$(1):$(if $(2),$(2),$(CACHE_TAG))$(comma)mode=max$(comma)oci-mediatypes=true$(comma)image-manifest=true)
+CACHE_FROM_TAGS ?= $(CACHE_TAG)
+cache-args = $(foreach t,$(CACHE_FROM_TAGS),--cache-from type=registry$(comma)ref=$(CACHE_REGISTRY)/$(1):$(t))$(if $(filter 1,$(WRITE_CACHE)), --cache-to type=registry$(comma)ref=$(CACHE_REGISTRY)/$(1):$(CACHE_TAG)$(comma)mode=max$(comma)oci-mediatypes=true$(comma)image-manifest=true$(comma)ignore-error=true)
 
 ifeq ($(COZYSTACK_VERSION),)
     $(shell git remote add upstream https://github.com/cozystack/cozystack.git || true)
     $(shell git fetch upstream --tags)
     COZYSTACK_VERSION = $(patsubst v%,%,$(shell git describe --tags --match 'v*'))
 endif
+
+# Go module fetches in image builds. IMAGE_GOPROXY reaches every Go builder
+# stage as the GOPROXY build arg, which a stage sees only once it declares
+# `ARG GOPROXY`. The pipe falls back to direct on any proxy error; Go's default
+# comma does so only on a 404 or 410, so an HTTP/2 stream reset from
+# proxy.golang.org fails the build. A module hosted in git can only be fetched
+# directly where the stage has git, which the alpine golang images lack; there
+# the retry around `go mod download` is the only cover. The value is not read
+# from the host's GOPROXY: a mirror on localhost or a file:// proxy is
+# unreachable from inside buildkit.
+IMAGE_GOPROXY ?= https://proxy.golang.org|direct
+BUILDX_ARGS += --build-arg 'GOPROXY=$(IMAGE_GOPROXY)'

@@ -68,12 +68,17 @@ resourcesPreset: "s1.nano"
 size: 10Gi
 
 ## @param {string} storageClass - StorageClass used to store the data.
+## @maxLength 253
+## @pattern ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
 ## @immutable
 ## @x-cozystack-options {source: storageclass}
 storageClass: ""
 
 ## @param {bool} external - Enable external access from outside the cluster.
 external: false
+
+## @param {*object} [affinity] - Pod affinity applied to RabbitMQ pods (standard Kubernetes corev1.Affinity). Use podAntiAffinity with topologyKey `kubernetes.io/hostname` to spread RabbitMQ pods across nodes.
+affinity: {}
 
 ## @typedef {struct} TLS - TLS configuration for RabbitMQ.
 ## @field {bool} [enabled] - Enable TLS for AMQPS (5671) and Management HTTPS (15671). Applies whether or not `external` is set. Plaintext AMQP (5672) and management (15672) keep serving unless `disableNonTLSListeners` is set as well. Moves the `port` key of the `<release>-default-user` Secret from 5672 to 5671, and the metrics port from 15692 to 15691. Defaults to false.
@@ -99,18 +104,13 @@ version: v4.2
 ##
 
 ## @typedef {struct} User - User configuration.
-## @field {string} [password] - Password for the user.
 
-## @param {map[string]User} users - Users configuration map.
+## @param {map[string]User} users - Users configuration map. Each user is a RabbitMQ user that messaging-topology-operator keeps from an account Secret the platform holds. Passwords are issued through the Cozystack credentials API: a mint on the account's `Credential` (`core.cozystack.io`) returns a new password once, and a revoke retires the password without issuing one. The operator applies either to the broker within seconds. A `password` key here is ignored. The administrator in `<release>-default-user` belongs to the platform and is not shown to tenants.
 users: {}
 ## Example:
 ## users:
-##   user1:
-##     password: strongpassword
-##   user2:
-##     password: hackme
-##   user3:
-##     password: testtest
+##   user1: {}
+##   user2: {}
 
 ## @typedef {struct} Roles - Virtual host roles.
 ## @field {[]string} [admin] - List of admin users.
@@ -134,3 +134,7 @@ vhosts: {}
 ##     roles:
 ##       admin:
 ##       - user3
+
+## @param {string} schedulingClass - Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.
+## @maxLength 63
+schedulingClass: ""

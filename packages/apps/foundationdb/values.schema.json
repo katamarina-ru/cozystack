@@ -2,6 +2,15 @@
   "title": "Chart Values",
   "type": "object",
   "properties": {
+    "version": {
+      "description": "FoundationDB major.minor version to deploy",
+      "type": "string",
+      "default": "v7.3",
+      "enum": [
+        "v7.4",
+        "v7.3"
+      ]
+    },
     "cluster": {
       "description": "Cluster configuration.",
       "type": "object",
@@ -10,8 +19,7 @@
         "faultDomain",
         "processCounts",
         "redundancyMode",
-        "storageEngine",
-        "version"
+        "storageEngine"
       ],
       "properties": {
         "faultDomain": {
@@ -26,12 +34,16 @@
             "key": {
               "description": "Fault domain key.",
               "type": "string",
-              "default": "kubernetes.io/hostname"
+              "default": "kubernetes.io/hostname",
+              "maxLength": 317,
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
             },
             "valueFrom": {
               "description": "Fault domain value source.",
               "type": "string",
-              "default": "spec.nodeName"
+              "default": "spec.nodeName",
+              "maxLength": 317,
+              "pattern": "^[A-Za-z0-9_.$'\\[\\]/-]*$"
             }
           }
         },
@@ -71,11 +83,6 @@
           "description": "Storage engine (ssd-2, ssd-redwood-v1, ssd-rocksdb-v1, memory).",
           "type": "string",
           "default": "ssd-2"
-        },
-        "version": {
-          "description": "Version of FoundationDB to use.",
-          "type": "string",
-          "default": "7.3.63"
         }
       }
     },
@@ -106,6 +113,8 @@
           "description": "Storage class (if not set, uses cluster default).",
           "type": "string",
           "default": "",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
           "x-kubernetes-validations": [
             {
               "rule": "self == oldSelf",
@@ -239,7 +248,9 @@
             "bucket": {
               "description": "DEPRECATED S3 bucket name.",
               "type": "string",
-              "default": ""
+              "default": "",
+              "maxLength": 63,
+              "pattern": "^([a-z0-9][a-z0-9.-]*[a-z0-9])?$"
             },
             "credentials": {
               "description": "DEPRECATED S3 credentials.",
@@ -265,7 +276,8 @@
             "endpoint": {
               "description": "DEPRECATED S3 endpoint URL.",
               "type": "string",
-              "default": ""
+              "default": "",
+              "pattern": "^[^\\s\"'$`\\x5c;\u0026|\u003c\u003e(){}]*$"
             },
             "region": {
               "description": "DEPRECATED S3 region.",
@@ -333,6 +345,12 @@
       "description": "Enable automatic pod replacements.",
       "type": "boolean",
       "default": true
+    },
+    "schedulingClass": {
+      "description": "Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.",
+      "type": "string",
+      "default": "",
+      "maxLength": 63
     }
   }
 }

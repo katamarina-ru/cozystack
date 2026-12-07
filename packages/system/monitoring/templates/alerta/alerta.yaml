@@ -10,8 +10,14 @@
 {{- $emailAlertnames := $email.alertnames | default list }}
 {{- $emailSeverities := $email.severities | default (list "critical" "major") }}
 {{- $emailPasswordSecret := "alertmanager-email-password" }}
+{{- $emailTemplateConfigMap := "alertmanager-email-template" }}
+{{- $emailTemplateRaw := index $email "template" }}
+{{- if not (or (kindIs "string" $emailTemplateRaw) (kindIs "invalid" $emailTemplateRaw)) }}
+{{- fail (printf "alerta.alerts.email.template must be the text of an Alertmanager template file, got a %s" (kindOf $emailTemplateRaw)) }}
+{{- end }}
+{{- $emailTemplate := $emailTemplateRaw | default "" }}
 {{- $emailSet := list }}
-{{- range $field := list "to" "from" "smarthost" "authUsername" "repeatInterval" "alertnames" "severities" }}
+{{- range $field := list "to" "from" "smarthost" "authUsername" "repeatInterval" "alertnames" "severities" "template" }}
 {{- if index $email $field }}{{ $emailSet = append $emailSet $field }}{{ end }}
 {{- end }}
 {{- $emailEnabled := gt (len $emailSet) 0 }}
@@ -101,12 +107,46 @@
 {{- fail (printf "alerta.alerts.email.severities entries must be plain severity names, got %q" (toString $severity)) }}
 {{- end }}
 {{- end }}
+{{- if $emailTemplate }}
+{{- if not (regexMatch "\\{\\{-?\\s*define\\s" $emailTemplate) }}
+{{- fail "alerta.alerts.email.template must define named templates, such as email.default.subject and email.default.html, because Alertmanager only uses the file through the names it defines" }}
+{{- end }}
+{{- end }}
 {{- end }}
 
 {{- $apiKey := randAlphaNum 32 }}
+{{- /*
+  Alerta signs its session JWTs with SECRET_KEY. The upstream image never
+  wires a real value into it: the entrypoint renders the generated key into
+  alertad.conf under the name SECRET (which the application never reads) and
+  unsets SECRET_KEY before exec, so at runtime the built-in default from
+  alerta.settings ("changeme") is used to sign and verify every token. We
+  generate a strong key here, persist it in this Secret so it survives
+  upgrades and pod restarts, and feed it to the application as a mounted
+  alertad.conf under the name the application actually reads.
+*/}}
+{{- $secretKey := randAlphaNum 64 }}
+{{- /*
+  Alerta's admin account must not share Grafana's credentials: Alerta exposes
+  the whole process environment through /api/management/properties to any
+  admin-scoped caller, so a shared password would hand Grafana's admin over
+  with it. Its own login lives in a Secret apart from this one, so tenants can
+  be shown it (monitoring-rd lists it) without the signing key and API key.
+  The entrypoint resets the admin user's password to it on every start, which
+  also replaces the Grafana password on installations that predate this.
+*/}}
+{{- $adminPassword := randAlphaNum 32 }}
+{{- with lookup "v1" "Secret" .Release.Namespace "alerta-admin-password" }}
+{{- with index .data "password" }}
+{{- $adminPassword = b64dec . }}
+{{- end }}
+{{- end }}
 {{- $existingSecret := lookup "v1" "Secret" .Release.Namespace "alerta" }}
 {{- if $existingSecret }}
 {{- $apiKey = index $existingSecret.data "alerta-api-key" | b64dec }}
+{{- if index $existingSecret.data "secret-key" }}
+{{- $secretKey = index $existingSecret.data "secret-key" | b64dec }}
+{{- end }}
 {{- end }}
 ---
 apiVersion: v1
@@ -118,6 +158,19 @@ metadata:
 type: Opaque
 data:
   alerta-api-key: {{ $apiKey | b64enc }}
+  secret-key: {{ $secretKey | b64enc }}
+  alertad.conf: {{ printf "DEBUG = False\nSECRET_KEY = %s\n" ($secretKey | quote) | b64enc }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: alerta-admin-password
+  labels:
+    app: alerta
+type: Opaque
+data:
+  user: {{ b64enc "admin" }}
+  password: {{ $adminPassword | b64enc }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -173,20 +226,20 @@ spec:
     spec:
       containers:
         - name: alerta
-          image: "alerta/alerta-web:9.1.0"
+          image: {{ include "cozy-lib.image" (list .Values.alerta.image $) }}
           imagePullPolicy: IfNotPresent
           resources: {{- toYaml .Values.alerta.resources | nindent 12 }}
           env:
             - name: ADMIN_USERS
               valueFrom:
                 secretKeyRef:
+                  name: alerta-admin-password
                   key: user
-                  name: grafana-admin-password
             - name: ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef:
+                  name: alerta-admin-password
                   key: password
-                  name: grafana-admin-password
             - name: ADMIN_KEY
               valueFrom:
                 secretKeyRef:
@@ -268,10 +321,19 @@ spec:
             - name: alerta-config
               mountPath: /app/config.js
               subPath: config.js
+            - name: alerta-server-config
+              mountPath: /app/alertad.conf
+              subPath: alertad.conf
       volumes:
         - name: alerta-config
           configMap:
             name: alerta
+        - name: alerta-server-config
+          secret:
+            secretName: alerta
+            items:
+              - key: alertad.conf
+                path: alertad.conf
 {{- if ne $gatewayEnabled "true" }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -408,6 +470,15 @@ stringData:
         {{- end }}
         send_resolved: true
     {{- end }}
+{{- if and $emailEnabled $emailTemplate }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $emailTemplateConfigMap }}
+data:
+  email.tmpl: {{ $emailTemplate | quote }}
+{{- end }}
 ---
 apiVersion: operator.victoriametrics.com/v1beta1
 kind: VMAlertmanager
@@ -419,11 +490,17 @@ spec:
       apps.cozystack.io/application.group: apps.cozystack.io
       apps.cozystack.io/application.kind: Monitoring
       apps.cozystack.io/application.name: {{ $.Release.Name }}
-  replicaCount: 3
+  replicaCount: {{ include "monitoring.alertmanager.replicas" $ }}
   configSecret: alertmanager
+  {{- include "monitoring.topologySpreadConstraints" (list $ "vmalertmanager" "alertmanager" "DoNotSchedule") | nindent 2 }}
   {{- if and $emailEnabled $email.authUsername }}
   secrets:
   - {{ $emailPasswordSecret | quote }}
+  {{- end }}
+  {{- if and $emailEnabled $emailTemplate }}
+  templates:
+  - name: {{ $emailTemplateConfigMap }}
+    key: email.tmpl
   {{- end }}
   podMetadata:
     labels:

@@ -112,6 +112,8 @@
       "description": "StorageClass used to store the data.",
       "type": "string",
       "default": "",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
       "x-kubernetes-validations": [
         {
           "rule": "self == oldSelf",
@@ -126,6 +128,12 @@
       "description": "Enable external access from outside the cluster.",
       "type": "boolean",
       "default": false
+    },
+    "affinity": {
+      "description": "Pod affinity applied to RabbitMQ pods (standard Kubernetes corev1.Affinity). Use podAntiAffinity with topologyKey `kubernetes.io/hostname` to spread RabbitMQ pods across nodes.",
+      "type": "object",
+      "default": {},
+      "x-kubernetes-preserve-unknown-fields": true
     },
     "tls": {
       "description": "TLS configuration. TLS is off unless `tls.enabled` is set to true.",
@@ -154,17 +162,11 @@
       ]
     },
     "users": {
-      "description": "Users configuration map.",
+      "description": "Users configuration map. Each user is a RabbitMQ user that messaging-topology-operator keeps from an account Secret the platform holds. Passwords are issued through the Cozystack credentials API: a mint on the account's `Credential` (`core.cozystack.io`) returns a new password once, and a revoke retires the password without issuing one. The operator applies either to the broker within seconds. A `password` key here is ignored. The administrator in `\u003crelease\u003e-default-user` belongs to the platform and is not shown to tenants.",
       "type": "object",
       "default": {},
       "additionalProperties": {
-        "type": "object",
-        "properties": {
-          "password": {
-            "description": "Password for the user.",
-            "type": "string"
-          }
-        }
+        "type": "object"
       }
     },
     "vhosts": {
@@ -199,6 +201,12 @@
           }
         }
       }
+    },
+    "schedulingClass": {
+      "description": "Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.",
+      "type": "string",
+      "default": "",
+      "maxLength": 63
     }
   }
 }

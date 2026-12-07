@@ -3,8 +3,30 @@ name: CodeQL
 on:
   push:
     branches: [main]
+    # Mirrors hack/code-changed.sh; hack/code-changed_test.bats keeps them equal.
+    # `paths`, not `paths-ignore`: Markdown under packages/ is code (Go tests
+    # read chart READMEs), and only `paths` documents re-including after `!`.
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!cmd/backport-batch/**'
+      - '!cmd/api-gate/**'
+      - '!img/**'
+      - '!.gemini/**'
+      - '!.github/ISSUE_TEMPLATE/**'
+      - '!.github/CODEOWNERS'
+      - '!.github/PULL_REQUEST_TEMPLATE.md'
+      - '!.github/labels.yml'
+      - '!.github/renovate.json'
+      - '!.coderabbit.yaml'
+      - '!security-insights.yml'
+      - '!LICENSE'
+      - '!**.md'
+      - 'packages/**.md'
   pull_request:
     branches: [main]
+    # No paths-ignore: CodeQL is a required check on main, and a path-filtered
+    # required workflow never reports, so the PR would wait on "Expected".
   schedule:
     # Weekly on Monday 03:27 UTC — off-peak and offset from the other
     # scheduled jobs (scorecard 06:00 Mon, labels 04:17 Mon, stale 04:37
@@ -21,9 +43,13 @@ concurrency:
 
 jobs:
   analyze:
+    if: (github.event_name == 'pull_request' || github.repository == 'cozystack/cozystack')
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      # The pipe falls back to direct on any proxy error (hack/common-envs.mk).
+      GOPROXY: "https://proxy.golang.org|direct"
     permissions:
       # Upload CodeQL results to the code-scanning dashboard. On pull_request
       # this is also what lets CodeQL post new-alert annotations on the diff.
@@ -53,18 +79,18 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2
+        uses: github/codeql-action/init@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -90,6 +116,6 @@ jobs:
           done
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2
+        uses: github/codeql-action/analyze@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
         with:
           category: "/language:${{ matrix.language }}"

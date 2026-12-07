@@ -22,9 +22,11 @@ This package provides a managed FoundationDB cluster deployment using the Founda
 ### Basic Configuration
 
 ```yaml
+# FoundationDB major.minor version (v7.4, v7.3)
+version: v7.3
+
 # Cluster process configuration
 cluster:
-  version: "7.3.63"
   processCounts:
     storage: 3           # Number of storage processes (determines cluster size)
     stateless: -1        # Automatically calculated
@@ -105,6 +107,16 @@ securityContext:
 2. Deploy this application package with your desired configuration
 3. The cluster will be automatically provisioned and configured
 
+## Connecting a client
+
+The cluster file is in the `cluster-file` key of the `<release>-config` ConfigMap, also shown on the ConfigMaps tab of the application in the console:
+
+```bash
+kubectl get configmap <release>-config --output jsonpath='{.data.cluster-file}' > fdb.cluster
+```
+
+Point the client at it with `FDB_CLUSTER_FILE=fdb.cluster`. Tenant users with the `use` level and above can read it.
+
 ## Monitoring
 
 This package includes WorkloadMonitor integration for cluster health monitoring and resource tracking. Monitoring can be disabled by setting:
@@ -149,7 +161,7 @@ For issues related to FoundationDB itself, refer to the [FoundationDB documentat
 
 For Cozystack-specific issues, consult the Cozystack documentation or support channels.
 
-> `storageClass` is annotated as immutable in the chart schema — see [`docs/storage-immutability.md`](../../../docs/storage-immutability.md) for the contract and which consumers enforce it.
+> `storageClass` is annotated as immutable in the chart schema — see [storageClass immutability](https://cozystack.io/docs/v1/operations/storage-class-immutability/) for the contract and which consumers enforce it.
 
 ## Parameters
 
@@ -157,12 +169,12 @@ For Cozystack-specific issues, consult the Cozystack documentation or support ch
 
 | Name                                       | Description                                                                                                                             | Type       | Value                    |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ------------------------ |
+| `version`                                  | FoundationDB major.minor version to deploy                                                                                              | `string`   | `v7.3`                   |
 | `cluster`                                  | Cluster configuration.                                                                                                                  | `object`   | `{}`                     |
 | `cluster.processCounts`                    | Process counts for different roles.                                                                                                     | `object`   | `{}`                     |
 | `cluster.processCounts.stateless`          | Number of stateless processes (-1 for automatic).                                                                                       | `int`      | `-1`                     |
 | `cluster.processCounts.storage`            | Number of storage processes (determines cluster size).                                                                                  | `int`      | `3`                      |
 | `cluster.processCounts.cluster_controller` | Number of cluster controller processes.                                                                                                 | `int`      | `1`                      |
-| `cluster.version`                          | Version of FoundationDB to use.                                                                                                         | `string`   | `7.3.63`                 |
 | `cluster.redundancyMode`                   | Database redundancy mode (single, double, triple, three_datacenter, three_datacenter_fallback).                                         | `string`   | `double`                 |
 | `cluster.storageEngine`                    | Storage engine (ssd-2, ssd-redwood-v1, ssd-rocksdb-v1, memory).                                                                         | `string`   | `ssd-2`                  |
 | `cluster.faultDomain`                      | Fault domain configuration.                                                                                                             | `object`   | `{}`                     |
@@ -199,4 +211,11 @@ For Cozystack-specific issues, consult the Cozystack documentation or support ch
 | `securityContext.runAsUser`  | User ID to run the container.              | `int`      | `4059`  |
 | `securityContext.runAsGroup` | Group ID to run the container.             | `int`      | `4059`  |
 | `automaticReplacements`      | Enable automatic pod replacements.         | `bool`     | `true`  |
+
+
+### Scheduling parameters
+
+| Name              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Type     | Value |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----- |
+| `schedulingClass` | Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant. | `string` | `""`  |
 

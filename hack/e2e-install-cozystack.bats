@@ -49,10 +49,10 @@
   # Best-effort: never fail the suite on the band-aid. Remove once tenant workers
   # no longer bulk-pull the OS image from the public internet in CI.
   local sid ver
-  sid=$(yq '.talos.schematicID' packages/apps/kubernetes/values.yaml 2>/dev/null)
-  ver=$(yq '.talos.version' packages/apps/kubernetes/values.yaml 2>/dev/null)
+  sid=$(yq '.talos.schematicID' packages/apps/kubernetes-nodes/values.yaml 2>/dev/null)
+  ver=$(yq '.talos.version' packages/apps/kubernetes-nodes/values.yaml 2>/dev/null)
   if [ -z "$sid" ] || [ "$sid" = "null" ] || [ -z "$ver" ] || [ "$ver" = "null" ]; then
-    echo "WARNING: could not read talos.schematicID/version from values.yaml — skipping mirror (fallback to public factory)"
+    echo "WARNING: could not read talos.schematicID/version from packages/apps/kubernetes-nodes/values.yaml — skipping mirror (fallback to public factory)"
     return 0
   fi
   # The CiliumClusterwideNetworkPolicy in the manifest is intentionally NOT applied
@@ -181,6 +181,11 @@
   # Wait for operator to create the platform PackageSource
   timeout 120 sh -ec 'until kubectl get packagesource cozystack.cozystack-platform >/dev/null 2>&1; do sleep 2; done'
 
+  # The storage control plane this install deploys. Set once here and read by
+  # both the generator, which passes it to the platform, and the prep, which
+  # needs it to take the matching branch and will not guess.
+  export COZY_STORAGE_BACKEND="${COZY_STORAGE_BACKEND:-linstor}"
+
   # Stage the generated manifest instead of piping it into kubectl: cozytest
   # runs under /bin/sh without pipefail, so a generator failure in a pipeline
   # could be hidden by kubectl successfully applying empty input.
@@ -275,10 +280,15 @@
   # competes with the rest of the install for node capacity, so a slow start
   # could fail a pull request that never touched monitoring. The monitoring
   # package itself stays installed, because tenant-application declares
-  # dependsOn cozystack.monitoring-application.
-  kubectl patch tenants/root -n tenant-root --type merge -p '{"spec":{"host":"example.org","ingress":true,"monitoring":false,"etcd":true,"isolated":true, "seaweedfs": true}}'
+  # dependsOn cozystack.monitoring-application. Turning it on also means
+  # flipping monitoring.rootEnabled in hack/e2e-platform-packages.sh.
+  #
+  # The root etcd stays off as well: every tenant Kubernetes cluster brings its
+  # own, and leaving the shared one off is what proves a cluster comes up with
+  # no tenant etcd anywhere above it.
+  kubectl patch tenants/root --namespace tenant-root --type merge --patch '{"spec":{"host":"example.org","ingress":true,"monitoring":false,"etcd":false,"isolated":true, "seaweedfs": true}}'
 
-  timeout 60 sh -ec 'until kubectl get hr -n tenant-root etcd ingress seaweedfs tenant-root >/dev/null 2>&1; do sleep 1; done'
+  timeout 60 sh -ec 'until kubectl get hr --namespace tenant-root ingress seaweedfs tenant-root >/dev/null 2>&1; do sleep 1; done'
   # tenant-root parent HR only flips Ready after every child HR is Ready,
   # so listing the children this patch enables plus the parent gives precise
   # failure messages without redundant separate waits. seaweedfs now
@@ -289,7 +299,7 @@
   # parent's Ready can land past the HR's single 15m timeout window; the HR
   # re-reconciles every 1m until it converges, so this wait is 20m to observe
   # that eventual Ready rather than expiring first.
-  kubectl wait hr/etcd hr/ingress hr/seaweedfs hr/tenant-root \
+  kubectl wait hr/ingress hr/seaweedfs hr/tenant-root \
     -n tenant-root --timeout=20m --for=condition=ready
 
 
@@ -299,16 +309,6 @@
   # NGINX ingress controller
   timeout 60 sh -ec 'until kubectl get deploy root-ingress-controller -n tenant-root >/dev/null 2>&1; do sleep 1; done'
   kubectl wait deploy/root-ingress-controller -n tenant-root --timeout=10m --for=condition=available
-
-  # etcd cluster. The v1alpha2 operator manages member Pods directly and creates
-  # NO StatefulSet, so gate on the EtcdCluster readiness signal (mirrors
-  # hack/e2e-chainsaw/etcd and the examples) plus the member Pods themselves.
-  timeout 60 sh -ec 'until kubectl -n tenant-root get etcdcluster.etcd-operator.cozystack.io/etcd >/dev/null 2>&1; do sleep 2; done'
-  kubectl -n tenant-root wait etcdcluster.etcd-operator.cozystack.io/etcd \
-    --for=jsonpath='{.status.conditions[?(@.type=="Available")].status}'=True --timeout=10m
-  kubectl -n tenant-root wait pod \
-    -l app.kubernetes.io/name=etcd,app.kubernetes.io/instance=etcd,app.kubernetes.io/managed-by=etcd-operator \
-    --for=condition=ready --timeout=10m
 }
 
 @test "Keycloak OIDC stack is healthy" {
@@ -366,6 +366,48 @@
   # has necessarily been re-reconciled, so Ready here means the whole upgrade
   # converged -- not just the one Deployment this test watched.
   kubectl wait hr/dashboard -n cozy-dashboard --timeout=10m --for=condition=ready
+
+  # The login redirect oauth2-proxy builds from the alpha config: the realm path
+  # must reach the browser-facing auth URL, an allowed kc_idp_hint must be passed
+  # through to Keycloak, and a value outside the allow pattern must be dropped.
+  # Asserted after the port-forward is gone: on failure set -e would skip a kill
+  # placed after the assertion, and a trap would hide the TAP line.
+  pf_log=$(mktemp)
+  kubectl -n cozy-dashboard port-forward deploy/incloud-web-gatekeeper 18000:8000 >"$pf_log" 2>&1 &
+  pf_pid=$!
+  hinted=""
+  rejected=""
+  if timeout 30 sh -ec 'until nc -z localhost 18000; do sleep 0.2; done'; then
+    hinted=$(curl -sS -o /dev/null -w '%{redirect_url}' 'http://localhost:18000/oauth2/start?kc_idp_hint=e2e-idp') || true
+    rejected=$(curl -sS -o /dev/null -w '%{redirect_url}' 'http://localhost:18000/oauth2/start?kc_idp_hint=e2e%26prompt%3Dnone') || true
+  fi
+  kill "$pf_pid" 2>/dev/null || true
+  wait "$pf_pid" 2>/dev/null || true
+
+  case "$hinted" in
+    https://keycloak.example.org/realms/cozy/protocol/openid-connect/auth\?*\&kc_idp_hint=e2e-idp\&*|https://keycloak.example.org/realms/cozy/protocol/openid-connect/auth\?*\&kc_idp_hint=e2e-idp) ;;
+    *)
+      echo "=== /oauth2/start?kc_idp_hint=e2e-idp did not redirect to the cozy realm with the hint ==="
+      echo "Location: ${hinted:-<none>}"
+      cat "$pf_log"
+      false
+      ;;
+  esac
+  case "$rejected" in
+    https://keycloak.example.org/realms/cozy/protocol/openid-connect/auth\?*kc_idp_hint*|https://keycloak.example.org/realms/cozy/protocol/openid-connect/auth\?*prompt=none*)
+      echo "=== a kc_idp_hint outside the allow pattern reached the Keycloak URL ==="
+      echo "Location: $rejected"
+      false
+      ;;
+    https://keycloak.example.org/realms/cozy/protocol/openid-connect/auth\?*) ;;
+    *)
+      echo "=== /oauth2/start with a rejected kc_idp_hint did not redirect to Keycloak ==="
+      echo "Location: ${rejected:-<none>}"
+      cat "$pf_log"
+      false
+      ;;
+  esac
+  rm -f "$pf_log"
 }
 
 @test "Aggregated API rejects Tenant name with dashes" {
@@ -412,8 +454,9 @@ EOF
   echo "$output" | grep -q "tenant names must"
   # And assert kubectl did NOT report creation — if validation regressed
   # into a "warn" variant, the server could still accept the object. A bare
-  # `! echo | grep` is vacuous under cozytest's `set -e` (suppressed for a `!`
-  # pipeline), so the regression would slip through; assert via `if ...; false`.
+  # `! echo | grep` is vacuous under cozytest's `set -e` (suppressed for any
+  # command whose status is inverted with `!`), so the regression would slip
+  # through; assert via `if ...; false`.
   if echo "$output" | grep -qi "created"; then echo "FAIL: kubectl reported the tenant as created — validation must reject it, not warn"; false; fi
 
   # Post-condition cleanup: even though we expect validation to reject the
@@ -466,6 +509,88 @@ EOF
   kubectl get limitrange -n tenant-test \
   -o jsonpath='{range .items[*].spec.limits[*]}{.default.cpu}{" "}{.default.memory}{" "}{.defaultRequest.cpu}{" "}{.defaultRequest.memory}{"\n"}{end}' \
   | grep -qx '250m 128Mi 25m 128Mi'
+}
+
+@test "Tenant super-admin holds no write verb outside the allowlist" {
+  # cozy:tenant:super-admin is aggregated from every ClusterRole labelled for
+  # it or for a level below, across several packages, so a write path into a
+  # tenant namespace can arrive without touching the role that names it. The
+  # raw kubevirt.io VirtualMachine grant did: a '*' that let a tenant size a VM
+  # outside any application. The effective rules are read back from the
+  # apiserver, after aggregation, and any write verb the allowlist does not
+  # name fails the test; adding a line there is the statement that the write
+  # is accounted for.
+  #
+  # The bare system:authenticated identity is subtracted first, so what
+  # Kubernetes grants every user (the selfsubject* reviews) does not tie the
+  # list to a Kubernetes version. An allowlisted line the cluster does not
+  # grant is reported without failing: a lane with COZY_DISABLED_PACKAGES set
+  # lacks the tenant roles those packages ship.
+  #
+  # Rules and status come from the same SelfSubjectRulesReview response, so
+  # a partial list cannot pass on the strength of a later, complete one.
+  # can-i --list hides both failure modes behind exit 0: it only warns on
+  # incomplete, and says nothing when RBAC reports an evaluationError with
+  # incomplete left false. The jq rendering keeps can-i's resource column,
+  # which the allowlist is written in.
+  #
+  # Lines covered by a wildcard grant are folded into it, so a '*' on a whole
+  # group (apps.cozystack.io, the gated API) does not make every new kind an
+  # allowlist edit. Staged through files rather than pipes: /bin/sh here has
+  # no pipefail, and a failed kubectl must not pass as an empty grant list.
+  local complete normalize subsume review allowlist granted baseline effective unexpected missing f
+  complete='.status.incomplete == false and (.status.evaluationError // "") == ""'
+  normalize='.status.resourceRules[] | . as $r
+    | ($r.resourceNames // [] | if length == 0 then ["-"] else . end)[] as $name
+    | $r.apiGroups[] as $group | $r.resources[] as $resource | $r.verbs[] as $verb
+    | select($verb != "get" and $verb != "list" and $verb != "watch")
+    | ($resource | split("/")) as $part
+    | $part[0] + (if $group == "" then "" else "." + $group end)
+      + (if ($part | length) > 1 then "/" + ($part[1:] | join("/")) else "" end)
+      + " " + $name + " " + $verb'
+  subsume='NR == FNR { have[$0] = 1; next }
+    {
+      dot = index($1, ".")
+      if (dot > 1 && $1 !~ /^\*\./ && (("*" substr($1, dot) " - *") in have)) next
+      if ($3 != "*" && (($1 " " $2 " *") in have)) next
+      print
+    }'
+  review=$(mktemp); allowlist=$(mktemp); granted=$(mktemp); baseline=$(mktemp)
+  effective=$(mktemp); unexpected=$(mktemp); missing=$(mktemp)
+  echo '{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectRulesReview","spec":{"namespace":"tenant-test"}}' > "$review"
+  # --validate=false: client-side validation would run as the impersonated
+  # identity, which cannot list CRDs.
+  timeout -k 5 30 kubectl create --validate=false -f "$review" -o json \
+    --as=e2e-rbac-probe --as-group=system:authenticated --as-group=tenant-test-super-admin > "$granted"
+  timeout -k 5 30 kubectl create --validate=false -f "$review" -o json \
+    --as=e2e-rbac-probe --as-group=system:authenticated > "$baseline"
+  for f in "$granted" "$baseline"; do
+    if jq -e "$complete" "$f" > /dev/null; then :; else
+      echo "FAIL: the apiserver could not enumerate the tenant-test rules completely:" >&2
+      jq -c '.status | {incomplete, evaluationError}' "$f" >&2
+      false
+    fi
+  done
+  jq -r "$normalize" "$granted" > "$granted.n"
+  jq -r "$normalize" "$baseline" > "$baseline.n"
+  yq '.writeVerbs[]' hack/e2e-tenant-super-admin-write-verbs.yaml > "$allowlist"
+  LC_ALL=C sort -u -o "$granted.n" "$granted.n"
+  LC_ALL=C sort -u -o "$baseline.n" "$baseline.n"
+  LC_ALL=C sort -u -o "$allowlist" "$allowlist"
+  LC_ALL=C comm -23 "$granted.n" "$baseline.n" > "$effective.n"
+  awk "$subsume" "$effective.n" "$effective.n" > "$effective"
+  LC_ALL=C comm -23 "$effective" "$allowlist" > "$unexpected"
+  LC_ALL=C comm -13 "$effective" "$allowlist" > "$missing"
+  if [ -s "$missing" ]; then
+    echo "allowlisted but not granted on this cluster:"
+    cat "$missing"
+  fi
+  if [ -s "$unexpected" ]; then
+    echo "FAIL: tenant-test-super-admin holds write verbs hack/e2e-tenant-super-admin-write-verbs.yaml does not allow:" >&2
+    cat "$unexpected" >&2
+    false
+  fi
+  rm -f "$review" "$allowlist" "$granted" "$granted.n" "$baseline" "$baseline.n" "$effective" "$effective.n" "$unexpected" "$missing"
 }
 
 @test "Deletion-protection VAP denies delete on labeled cozystack-version ConfigMap" {
@@ -530,9 +655,17 @@ EOF
     -o jsonpath='{.data.version}')
   kubectl delete configmap cozystack-version -n cozy-system
   # A bare `! kubectl get` is vacuous under cozytest's `set -e` (errexit is
-  # suppressed for a `!` pipeline), so a delete that silently failed would not
-  # fail the test; assert the absence via `if kubectl get; then ...; false`.
-  if kubectl get configmap cozystack-version -n cozy-system 2>/dev/null; then echo "FAIL: cozystack-version configmap must be gone after delete with the no-delete label removed"; false; fi
+  # suppressed for any command whose status is inverted with `!`), so a
+  # delete that silently failed would not fail the test. Nor may the absence
+  # rest on the exit status alone: `kubectl get` exits 1 for a NotFound and 1
+  # for a connection, auth or discovery failure, so an api-server the test
+  # cannot reach would read as proof the delete worked. `--ignore-not-found`
+  # collapses the NotFound alone into success with empty output, leaving the
+  # status free to mean a failed read.
+  if ! still_there=$(kubectl get configmap cozystack-version -n cozy-system --ignore-not-found -o name); then
+    echo "FAIL: reading the cozystack-version configmap did not answer"; false
+  fi
+  if [ -n "$still_there" ]; then echo "FAIL: cozystack-version configmap must be gone after delete with the no-delete label removed"; false; fi
   # Reconstruct: declarative apply matches the chart template at
   # packages/core/platform/templates/cozystack-version.yaml — same label set
   # AND the helm.sh/resource-policy: keep annotation that pins the ConfigMap
@@ -550,4 +683,41 @@ metadata:
 data:
   version: "${version}"
 EOF
+}
+
+@test "Tenant namespace delete policy refuses a direct delete and keeps the Tenant uninstall" {
+  if ! kubectl api-resources --api-group=admissionregistration.k8s.io \
+       2>/dev/null | grep -qw validatingadmissionpolicies; then
+    skip "ValidatingAdmissionPolicy API not available on this cluster"
+  fi
+  kubectl get validatingadmissionpolicy cozystack-tenant-namespace-delete-policy
+  kubectl get validatingadmissionpolicybinding cozystack-tenant-namespace-delete-policy
+
+  kubectl apply -f - <<EOF
+apiVersion: apps.cozystack.io/v1alpha1
+kind: Tenant
+metadata:
+  name: deleteprobe
+  namespace: tenant-root
+spec: {}
+EOF
+  timeout 60 sh -ec 'until kubectl get hr/tenant-deleteprobe -n tenant-root >/dev/null 2>&1; do sleep 2; done'
+  kubectl wait hr/tenant-deleteprobe -n tenant-root --timeout=1m --for=condition=ready
+
+  local selected output rc still_there
+  selected=$(kubectl get namespaces --selector tenant.cozystack.io/tenant-root --field-selector metadata.name=tenant-deleteprobe -o name)
+  [ "$selected" = "namespace/tenant-deleteprobe" ]
+
+  output=$(kubectl delete namespace tenant-deleteprobe --dry-run=server 2>&1) && rc=0 || rc=$?
+  echo "kubectl delete exit=$rc, output=$output"
+  [ "$rc" -ne 0 ]
+  echo "$output" | grep -qF "ValidatingAdmissionPolicy 'cozystack-tenant-namespace-delete-policy'"
+  echo "$output" | grep -qF 'kubectl delete tenants.apps.cozystack.io deleteprobe --namespace tenant-root.'
+
+  kubectl delete tenants.apps.cozystack.io deleteprobe -n tenant-root --timeout=5m
+  kubectl wait namespace/tenant-deleteprobe --for=delete --timeout=5m
+  if ! still_there=$(kubectl get namespace tenant-deleteprobe --ignore-not-found -o name); then
+    echo "FAIL: reading the tenant-deleteprobe namespace did not answer"; false
+  fi
+  if [ -n "$still_there" ]; then echo "FAIL: deleting the Tenant must remove its namespace"; false; fi
 }

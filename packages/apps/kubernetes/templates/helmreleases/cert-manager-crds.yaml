@@ -1,4 +1,4 @@
-{{- if and .Values.addons.certManager.enabled .Values._namespace.etcd }}
+{{- if .Values.addons.certManager.enabled }}
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
@@ -42,7 +42,6 @@ kind: Secret
 metadata:
   name: {{ .Release.Name }}-cert-manager-crds-values-override
 stringData:
-  values: |
-    {{- toYaml .Values.addons.certManager.valuesOverride | nindent 4 }}
+  values: {{ printf "%s\n" (include "cozy-lib.yaml.toYaml" (list .Values.addons.certManager.valuesOverride "addons.certManager.valuesOverride")) | quote }}
 {{- end }}
 {{- end }}

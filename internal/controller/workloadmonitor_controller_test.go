@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	cozyv1alpha1 "github.com/cozystack/cozystack/api/v1alpha1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +42,7 @@ func TestReconcile_OperationalStatusPersisted(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = cozyv1alpha1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = cosiv1alpha1.AddToScheme(scheme)
 
 	minReplicas := int32(2)
@@ -105,6 +109,7 @@ func TestReconcile_OperationalTrue_WhenEnoughReplicas(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = cozyv1alpha1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = cosiv1alpha1.AddToScheme(scheme)
 
 	minReplicas := int32(1)
@@ -234,6 +239,7 @@ func TestReconcile_MonitorLabelsPropagatedToPodWorkload(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = cozyv1alpha1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = cosiv1alpha1.AddToScheme(scheme)
 
 	monitor := &cozyv1alpha1.WorkloadMonitor{
@@ -306,6 +312,7 @@ func TestReconcile_BackwardCompat_NoMonitorLabels(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = cozyv1alpha1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = cosiv1alpha1.AddToScheme(scheme)
 
 	monitor := &cozyv1alpha1.WorkloadMonitor{
@@ -358,6 +365,7 @@ func TestReconcile_OperationalTrue_WhenNoMinReplicas(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = cozyv1alpha1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
+	_ = batchv1.AddToScheme(scheme)
 	_ = cosiv1alpha1.AddToScheme(scheme)
 
 	monitor := &cozyv1alpha1.WorkloadMonitor{
@@ -402,6 +410,7 @@ func newTestScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	_ = cozyv1alpha1.AddToScheme(s)
 	_ = corev1.AddToScheme(s)
+	_ = batchv1.AddToScheme(s)
 	_ = cosiv1alpha1.AddToScheme(s)
 	return s
 }
@@ -868,7 +877,7 @@ func TestReconcileNoBucketClaimSkips(t *testing.T) {
 
 func TestQueryAllBucketMetrics(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[
 			{"metric":{"__name__":"SeaweedFS_s3_bucket_size_bytes","bucket":"bucket-aaa"},"value":[1713000000,"10485864"]},
 			{"metric":{"__name__":"SeaweedFS_s3_bucket_physical_size_bytes","bucket":"bucket-aaa"},"value":[1713000000,"20971728"]},
 			{"metric":{"__name__":"SeaweedFS_s3_bucket_size_bytes","bucket":"bucket-bbb"},"value":[1713000000,"0"]}
@@ -907,7 +916,7 @@ func TestQueryAllBucketMetrics(t *testing.T) {
 
 func TestQueryAllBucketMetricsEmpty(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
 	}))
 	defer srv.Close()
 
@@ -951,7 +960,7 @@ func TestQueryAllBucketMetricsPathPrefixAndUserinfo(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotUser, gotPass, gotOK = r.BasicAuth()
-		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
 	}))
 	defer srv.Close()
 
@@ -1217,7 +1226,7 @@ func TestReconcileBucketMetricsFromEndpointOverride(t *testing.T) {
 		if r.URL.Path != "/vm/select/0/prometheus/api/v1/query" {
 			t.Errorf("unexpected query path %q", r.URL.Path)
 		}
-		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[
 			{"metric":{"__name__":"SeaweedFS_s3_bucket_size_bytes","bucket":"cosi-abc123"},"value":[1713000000,"4096"]}
 		]}}`)
 	}))
@@ -1329,7 +1338,7 @@ func TestReconcileRetainsLastKnownSizesOnQueryFailure(t *testing.T) {
 
 func TestReconcileRetainsLastKnownSizesWhenBucketMissingFromResult(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
 	}))
 	defer srv.Close()
 
@@ -1516,6 +1525,74 @@ func TestReconcile_PVCStorageClassResourceKey(t *testing.T) {
 	}
 }
 
+func TestReconcile_ServiceIPPoolResourceKey(t *testing.T) {
+	const (
+		current    = "metallb.io/ip-allocated-from-pool"
+		deprecated = "metallb.universe.tf/ip-allocated-from-pool"
+	)
+	cases := []struct {
+		name        string
+		annotations map[string]string
+		wantKey     string
+	}{
+		{"current key", map[string]string{current: "public"}, "public.ipaddresspool.metallb.io/requests.ipaddresses"},
+		{"deprecated key", map[string]string{deprecated: "legacy"}, "legacy.ipaddresspool.metallb.io/requests.ipaddresses"},
+		{"current key wins", map[string]string{current: "public", deprecated: "legacy"}, "public.ipaddresspool.metallb.io/requests.ipaddresses"},
+		{"no annotations fall back to default", nil, "default.ipaddresspool.metallb.io/requests.ipaddresses"},
+		{"empty value falls back to default", map[string]string{current: ""}, "default.ipaddresspool.metallb.io/requests.ipaddresses"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newTestScheme()
+			monitor := &cozyv1alpha1.WorkloadMonitor{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-monitor", Namespace: "default"},
+				Spec: cozyv1alpha1.WorkloadMonitorSpec{
+					Selector: map[string]string{"app": "test"},
+					Kind:     "ingress",
+					Type:     "controller",
+				},
+			}
+			svc := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "lb",
+					Namespace:   "default",
+					Labels:      map[string]string{"app": "test"},
+					Annotations: tc.annotations,
+				},
+				Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+				Status: corev1.ServiceStatus{
+					LoadBalancer: corev1.LoadBalancerStatus{
+						Ingress: []corev1.LoadBalancerIngress{{IP: "192.0.2.10"}},
+					},
+				},
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(monitor, svc).
+				WithStatusSubresource(monitor).
+				Build()
+
+			reconciler := &WorkloadMonitorReconciler{Client: fakeClient, Scheme: scheme}
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-monitor", Namespace: "default"}}
+			if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+				t.Fatalf("Reconcile returned error: %v", err)
+			}
+
+			workload := &cozyv1alpha1.Workload{}
+			if err := fakeClient.Get(context.TODO(), types.NamespacedName{Name: "svc-lb", Namespace: "default"}, workload); err != nil {
+				t.Fatalf("Failed to get Workload: %v", err)
+			}
+			got, ok := workload.Status.Resources[tc.wantKey]
+			if !ok || len(workload.Status.Resources) != 1 {
+				t.Fatalf("expected only resource key %q, got %v", tc.wantKey, workload.Status.Resources)
+			}
+			if got.Cmp(resource.MustParse("1")) != 0 {
+				t.Errorf("expected one address, got %s", got.String())
+			}
+		})
+	}
+}
+
 func newDataVolume(name string, labels map[string]string, phase *string) *unstructured.Unstructured {
 	dv := &unstructured.Unstructured{}
 	dv.SetGroupVersionKind(dataVolumeGVK)
@@ -1645,6 +1722,101 @@ func TestReconcile_DataVolumeMessageNamesTheDiskAndPhase(t *testing.T) {
 				t.Errorf("Reason = %q, want %q", got.Status.Reason, wantReason)
 			}
 		})
+	}
+}
+
+func withRunningCondition(dv *unstructured.Unstructured, status, reason, message string) *unstructured.Unstructured {
+	_ = unstructured.SetNestedSlice(dv.Object, []any{map[string]any{
+		"type":    "Running",
+		"status":  status,
+		"reason":  reason,
+		"message": message,
+	}}, "status", "conditions")
+	return dv
+}
+
+func TestReconcile_DataVolumeMessageCarriesTheImporterError(t *testing.T) {
+	selected := map[string]string{"app.kubernetes.io/instance": "vm-disk-test"}
+	phase := func(p string) *string { return &p }
+	// Running conditions CDI v1.64 wrote for importers that kept failing; only
+	// the host name is changed. v1.66 builds the condition the same way for a
+	// single-container importer.
+	const (
+		http404 = "Unable to connect to http data source: expected status code 200, got 404. Status: 404 Not Found"
+		noHost  = `Unable to connect to http data source: HTTP request errored: Get "http://image.example.invalid/disk.img": dial tcp: lookup image.example.invalid on 10.96.0.10:53: no such host`
+	)
+	cases := []struct {
+		name                    string
+		phase                   *string
+		status, reason, message string
+		want                    string
+	}{
+		{"404 from the source", phase("ImportInProgress"), "False", "Error", http404,
+			"DataVolume vm-disk-test is ImportInProgress: " + http404},
+		{"unresolvable host", phase("ImportInProgress"), "False", "Error", noHost,
+			"DataVolume vm-disk-test is ImportInProgress: " + noHost},
+		{"unschedulable importer", phase("ImportScheduled"), "False", "Unschedulable", "Importer pod cannot be scheduled",
+			"DataVolume vm-disk-test is ImportScheduled: Importer pod cannot be scheduled"},
+		{"fatal checksum error", phase("Failed"), "False", "ChecksumError", "checksum mismatch",
+			"DataVolume vm-disk-test is Failed: checksum mismatch"},
+		{"no phase", nil, "False", "Error", http404,
+			"DataVolume vm-disk-test has no phase: " + http404},
+		{"importer not started yet", phase("ImportScheduled"), "False", "", "",
+			"DataVolume vm-disk-test is ImportScheduled"},
+		{"importer running", phase("ImportInProgress"), "True", "Pod is running", "transferring",
+			"DataVolume vm-disk-test is ImportInProgress"},
+		{"source state unknown", phase("CloneInProgress"), "Unknown", "Pending and Unknown", "Pod Pending and source state unknown",
+			"DataVolume vm-disk-test is CloneInProgress"},
+		{"clone pods both waiting without a message", phase("CloneInProgress"), "False", "ContainerCreating and ContainerCreating", " and ",
+			"DataVolume vm-disk-test is CloneInProgress"},
+		{"only the source pod has a message", phase("CloneInProgress"), "False", "ContainerCreating and Error", " and source unreachable",
+			"DataVolume vm-disk-test is CloneInProgress: source unreachable"},
+		{"both clone pods have a message", phase("CloneInProgress"), "False", "Pending and Pending", "Pod Pending and Pod Pending",
+			"DataVolume vm-disk-test is CloneInProgress: Pod Pending and Pod Pending"},
+		{"populated", phase("Succeeded"), "False", "Completed", "Import Complete", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dv := withRunningCondition(newDataVolume("vm-disk-test", selected, tc.phase), tc.status, tc.reason, tc.message)
+			got := reconcileDataVolumeMonitor(t, true, nil, dv)
+			if got.Status.Message != tc.want {
+				t.Errorf("Message = %q, want %q", got.Status.Message, tc.want)
+			}
+		})
+	}
+
+	t.Run("only the Running condition is read", func(t *testing.T) {
+		dv := withRunningCondition(newDataVolume("vm-disk-test", selected, phase("ImportInProgress")), "True", "Pod is running", "")
+		conditions, _, _ := unstructured.NestedSlice(dv.Object, "status", "conditions")
+		conditions = append([]any{map[string]any{
+			"type": "Bound", "status": "False", "reason": "Pending",
+			"message": "target PVC vm-disk-test Pending and [prime-1] : " + http404,
+		}}, conditions...)
+		_ = unstructured.SetNestedSlice(dv.Object, conditions, "status", "conditions")
+		got := reconcileDataVolumeMonitor(t, true, nil, dv)
+		if want := "DataVolume vm-disk-test is ImportInProgress"; got.Status.Message != want {
+			t.Errorf("Message = %q, want %q", got.Status.Message, want)
+		}
+	})
+}
+
+// The fixture is a DataVolume read off a CDI v1.64 cluster after its importer
+// had restarted 1988 times on a 404; only names and the URL are changed. For a
+// single-container importer failing like this one, the pinned v1.66 differs
+// only in requiring every container to run before it reports Running=True.
+func TestReconcile_LiveStuckImportNamesTheSourceError(t *testing.T) {
+	raw, err := os.ReadFile("testdata/datavolume-http-404.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dv := &unstructured.Unstructured{}
+	if err := dv.UnmarshalJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+	got := reconcileDataVolumeMonitor(t, true, nil, dv)
+	const want = "DataVolume vm-disk-test is ImportInProgress: Unable to connect to http data source: expected status code 200, got 404. Status: 404 Not Found"
+	if *got.Status.Operational || got.Status.Message != want {
+		t.Errorf("Operational=%v Message=%q, want false and %q", *got.Status.Operational, got.Status.Message, want)
 	}
 }
 
@@ -2335,5 +2507,925 @@ func TestReconcile_PVCOfANotReadyDataVolumeIsNotOperational(t *testing.T) {
 				t.Errorf("PVC Workload Operational = %v, want %v", workload.Status.Operational, tc.want)
 			}
 		})
+	}
+}
+
+func TestBucketWorkloadName(t *testing.T) {
+	for claim, want := range map[string]string{
+		// a Bucket application's claim is named after its bucket- release
+		"bucket-cozy-backups": "bucket-cozy-backups",
+		"my-bucket":           "bucket-my-bucket",
+		"harbor-x-registry":   "bucket-harbor-x-registry",
+	} {
+		if got := bucketWorkloadName(claim); got != want {
+			t.Errorf("bucketWorkloadName(%q) = %q, want %q", claim, got, want)
+		}
+	}
+}
+
+// reconcileBucketApp reconciles a Bucket application named cozy-backups
+// alongside the given existing objects and returns the client.
+func reconcileBucketApp(t *testing.T, existing ...client.Object) client.Client {
+	t.Helper()
+	s := newTestScheme()
+	monitor := &cozyv1alpha1.WorkloadMonitor{
+		ObjectMeta: metav1.ObjectMeta{Name: "bucket-cozy-backups", Namespace: "tenant-demo"},
+		Spec: cozyv1alpha1.WorkloadMonitorSpec{
+			Kind:     "bucket",
+			Type:     "s3",
+			Selector: map[string]string{"app.kubernetes.io/instance": "bucket-cozy-backups"},
+		},
+	}
+	bc := &cosiv1alpha1.BucketClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "bucket-cozy-backups",
+			Namespace: "tenant-demo",
+			UID:       "claim-uid",
+			Labels:    map[string]string{"app.kubernetes.io/instance": "bucket-cozy-backups"},
+		},
+		Spec:   cosiv1alpha1.BucketClaimSpec{BucketClassName: "seaweedfs", Protocols: []cosiv1alpha1.Protocol{cosiv1alpha1.ProtocolS3}},
+		Status: cosiv1alpha1.BucketClaimStatus{BucketReady: true, BucketName: "cosi-abc123"},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(append([]client.Object{monitor, bc}, existing...)...).
+		WithStatusSubresource(monitor).
+		Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: monitor.Name, Namespace: monitor.Namespace}}
+	if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+	return c
+}
+
+func legacyBucketWorkloadOwnedBy(uid types.UID) *cozyv1alpha1.Workload {
+	return &cozyv1alpha1.Workload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "bucket-bucket-cozy-backups",
+			Namespace: "tenant-demo",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "objectstorage.k8s.io/v1alpha1",
+				Kind:       "BucketClaim",
+				Name:       "bucket-cozy-backups",
+				UID:        uid,
+			}},
+		},
+		Status: cozyv1alpha1.WorkloadStatus{
+			Kind: "bucket",
+			Type: "s3",
+			Resources: map[string]resource.Quantity{
+				resourceS3StorageBytes:         resource.MustParse("689Gi"),
+				resourceS3PhysicalStorageBytes: resource.MustParse("1378Gi"),
+			},
+		},
+	}
+}
+
+func TestReconcileBucketApp_NoDoublePrefix(t *testing.T) {
+	c := reconcileBucketApp(t)
+
+	if err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-cozy-backups", Namespace: "tenant-demo"}, &cozyv1alpha1.Workload{}); err != nil {
+		t.Fatalf("expected Workload bucket-cozy-backups, got error: %v", err)
+	}
+	err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-bucket-cozy-backups", Namespace: "tenant-demo"}, &cozyv1alpha1.Workload{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("expected no Workload bucket-bucket-cozy-backups, got error %v", err)
+	}
+}
+
+func TestReconcileBucketApp_ReplacesLegacyWorkload(t *testing.T) {
+	c := reconcileBucketApp(t, legacyBucketWorkloadOwnedBy("claim-uid"))
+
+	err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-bucket-cozy-backups", Namespace: "tenant-demo"}, &cozyv1alpha1.Workload{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("expected the legacy Workload to be deleted, got error %v", err)
+	}
+	workload := &cozyv1alpha1.Workload{}
+	if err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-cozy-backups", Namespace: "tenant-demo"}, workload); err != nil {
+		t.Fatalf("expected Workload bucket-cozy-backups, got error: %v", err)
+	}
+	// no metrics endpoint in this test, so the sizes can only come from the legacy Workload
+	for key, size := range map[string]string{resourceS3StorageBytes: "689Gi", resourceS3PhysicalStorageBytes: "1378Gi"} {
+		got := workload.Status.Resources[key]
+		if want := resource.MustParse(size); got.Cmp(want) != 0 {
+			t.Errorf("%s = %s, want %s carried over from the legacy Workload", key, got.String(), want.String())
+		}
+	}
+}
+
+func TestReconcileBucketApp_KeepsLegacyNameOwnedByAnotherClaim(t *testing.T) {
+	c := reconcileBucketApp(t, legacyBucketWorkloadOwnedBy("other-claim-uid"))
+
+	foreign := &cozyv1alpha1.Workload{}
+	if err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-bucket-cozy-backups", Namespace: "tenant-demo"}, foreign); err != nil {
+		t.Fatalf("expected a Workload owned by another claim to stay, got error: %v", err)
+	}
+	workload := &cozyv1alpha1.Workload{}
+	if err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-cozy-backups", Namespace: "tenant-demo"}, workload); err != nil {
+		t.Fatalf("expected Workload bucket-cozy-backups, got error: %v", err)
+	}
+	if _, ok := workload.Status.Resources[resourceS3StorageBytes]; ok {
+		t.Errorf("expected no size taken from a Workload owned by another claim, got %v", workload.Status.Resources)
+	}
+}
+
+// Bucket applications "x" and "bucket-x" in one namespace: the legacy name
+// of the first (bucket-bucket-x) is the new name of the second.
+func TestReconcileBucketApps_LegacyNameIsAnotherAppsNewName(t *testing.T) {
+	for _, order := range [][]string{
+		{"bucket-bucket-x", "bucket-x", "bucket-bucket-x"},
+		{"bucket-x", "bucket-bucket-x", "bucket-x"},
+	} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			s := newTestScheme()
+			monX, claimX := bucketMonitorAndClaim("bucket-x", "uid-x")
+			monBX, claimBX := bucketMonitorAndClaim("bucket-bucket-x", "uid-bx")
+			c := fake.NewClientBuilder().WithScheme(s).
+				WithObjects(monX, claimX, monBX, claimBX,
+					bucketWorkloadWithSize("bucket-bucket-x", "bucket-x", "uid-x", "689Gi"),
+					bucketWorkloadWithSize("bucket-bucket-bucket-x", "bucket-bucket-x", "uid-bx", "100Gi")).
+				WithStatusSubresource(monX, monBX).
+				Build()
+			reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+			for _, monitor := range order {
+				req := reconcile.Request{NamespacedName: types.NamespacedName{Name: monitor, Namespace: "tenant-demo"}}
+				if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+					t.Fatalf("Reconcile(%s) returned error: %v", monitor, err)
+				}
+			}
+
+			for name, want := range map[string]struct {
+				owner types.UID
+				size  string
+			}{
+				"bucket-x":        {"uid-x", "689Gi"},
+				"bucket-bucket-x": {"uid-bx", "100Gi"},
+			} {
+				w := &cozyv1alpha1.Workload{}
+				if err := c.Get(context.TODO(), types.NamespacedName{Name: name, Namespace: "tenant-demo"}, w); err != nil {
+					t.Errorf("Workload %s: %v", name, err)
+					continue
+				}
+				if len(w.OwnerReferences) != 1 || w.OwnerReferences[0].UID != want.owner {
+					t.Errorf("Workload %s owners = %v, want only %s", name, w.OwnerReferences, want.owner)
+				}
+				got := w.Status.Resources[resourceS3StorageBytes]
+				if got.Cmp(resource.MustParse(want.size)) != 0 {
+					t.Errorf("Workload %s size = %s, want %s", name, got.String(), want.size)
+				}
+			}
+			err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-bucket-bucket-x", Namespace: "tenant-demo"}, &cozyv1alpha1.Workload{})
+			if !apierrors.IsNotFound(err) {
+				t.Errorf("expected legacy bucket-bucket-bucket-x to be deleted, got error %v", err)
+			}
+		})
+	}
+}
+
+// bucketMonitorAndClaim returns a bucket WorkloadMonitor and the claim it
+// selects, both named name.
+func bucketMonitorAndClaim(name string, uid types.UID) (*cozyv1alpha1.WorkloadMonitor, *cosiv1alpha1.BucketClaim) {
+	labels := map[string]string{"app.kubernetes.io/instance": name}
+	return &cozyv1alpha1.WorkloadMonitor{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "tenant-demo"},
+			Spec:       cozyv1alpha1.WorkloadMonitorSpec{Kind: "bucket", Type: "s3", Selector: labels},
+		}, &cosiv1alpha1.BucketClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "tenant-demo", UID: uid, Labels: labels},
+			Spec:       cosiv1alpha1.BucketClaimSpec{BucketClassName: "seaweedfs", Protocols: []cosiv1alpha1.Protocol{cosiv1alpha1.ProtocolS3}},
+			Status:     cosiv1alpha1.BucketClaimStatus{BucketReady: true, BucketName: "cosi-" + string(uid)},
+		}
+}
+
+func bucketWorkloadWithSize(name, owner string, uid types.UID, size string) *cozyv1alpha1.Workload {
+	w := legacyBucketWorkloadOwnedBy(uid)
+	w.Name = name
+	w.OwnerReferences[0].Name = owner
+	w.Status.Resources = map[string]resource.Quantity{resourceS3StorageBytes: resource.MustParse(size)}
+	return w
+}
+
+func workloadSize(t *testing.T, c client.Client, name string) (resource.Quantity, *cozyv1alpha1.Workload) {
+	t.Helper()
+	w := &cozyv1alpha1.Workload{}
+	if err := c.Get(context.TODO(), types.NamespacedName{Name: name, Namespace: "tenant-demo"}, w); err != nil {
+		t.Fatalf("Workload %s: %v", name, err)
+	}
+	return w.Status.Resources[resourceS3StorageBytes], w
+}
+
+// For a claim without the prefix the legacy and the new name coincide, so
+// its own Workload must not be mistaken for a legacy one.
+func TestReconcileBucketClaim_UnprefixedClaimKeepsItsWorkload(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("my-bucket", "uid-mine")
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, bucketWorkloadWithSize("bucket-my-bucket", "my-bucket", "uid-mine", "50Gi")).
+		WithStatusSubresource(monitor).Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "my-bucket", Namespace: "tenant-demo"}}
+	for range 2 {
+		if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+			t.Fatalf("Reconcile returned error: %v", err)
+		}
+	}
+	if got, _ := workloadSize(t, c, "bucket-my-bucket"); got.Cmp(resource.MustParse("50Gi")) != 0 {
+		t.Errorf("size = %s, want 50Gi", got.String())
+	}
+}
+
+func TestReconcileBucketApp_RecordedSizeWinsOverLegacy(t *testing.T) {
+	c := reconcileBucketApp(t,
+		legacyBucketWorkloadOwnedBy("claim-uid"),
+		bucketWorkloadWithSize("bucket-cozy-backups", "bucket-cozy-backups", "claim-uid", "700Gi"))
+
+	if got, _ := workloadSize(t, c, "bucket-cozy-backups"); got.Cmp(resource.MustParse("700Gi")) != 0 {
+		t.Errorf("size = %s, want the recorded 700Gi rather than the legacy 689Gi", got.String())
+	}
+}
+
+// Claims "x" and "bucket-x" both map to Workload "bucket-x"; the second one
+// must not take over the first one's Workload.
+func TestReconcileBucketClaim_DoesNotAdoptAnotherClaimsWorkload(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("bucket-x", "uid-bx")
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, bucketWorkloadWithSize("bucket-x", "x", "uid-x", "10Gi")).
+		WithStatusSubresource(monitor).Build()
+	recorder := record.NewFakeRecorder(10)
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s, Recorder: recorder}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "bucket-x", Namespace: "tenant-demo"}}
+	if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+
+	got, w := workloadSize(t, c, "bucket-x")
+	if len(w.OwnerReferences) != 1 || w.OwnerReferences[0].UID != "uid-x" {
+		t.Errorf("owners = %v, want only uid-x", w.OwnerReferences)
+	}
+	if got.Cmp(resource.MustParse("10Gi")) != 0 {
+		t.Errorf("size = %s, want 10Gi untouched", got.String())
+	}
+	select {
+	case e := <-recorder.Events:
+		if !strings.Contains(e, "BucketWorkloadNameTaken") {
+			t.Errorf("event = %q, want BucketWorkloadNameTaken", e)
+		}
+	default:
+		t.Error("expected a BucketWorkloadNameTaken event")
+	}
+	// the bucket is still metered, under its legacy name
+	if _, own := workloadSize(t, c, "bucket-bucket-x"); len(own.OwnerReferences) != 1 || own.OwnerReferences[0].UID != "uid-bx" {
+		t.Errorf("bucket-bucket-x owners = %v, want only uid-bx", own.OwnerReferences)
+	}
+}
+
+// While the new name is held by another owner, the bucket's legacy Workload
+// keeps being updated rather than freezing at its last size.
+func TestReconcileBucketClaim_KeepsMeteringUnderLegacyNameWhileNewNameIsHeld(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("bucket-x", "uid-bx")
+	legacy := bucketWorkloadWithSize("bucket-bucket-x", "bucket-x", "uid-bx", "689Gi")
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, legacy, bucketWorkloadWithSize("bucket-x", "x", "uid-x", "10Gi")).
+		WithStatusSubresource(monitor).Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	// the second pass has nothing left to change, so nothing masks a delete
+	for range 2 {
+		if err := reconciler.reconcileBucketClaimForMonitor(context.TODO(), monitor, *claim, nil); err != nil {
+			t.Fatalf("reconcileBucketClaimForMonitor returned error: %v", err)
+		}
+	}
+
+	got, w := workloadSize(t, c, "bucket-bucket-x")
+	if w.Labels[workloadMonitorLabel] != "bucket-x" {
+		t.Errorf("legacy Workload not updated: labels = %v", w.Labels)
+	}
+	if got.Cmp(resource.MustParse("689Gi")) != 0 || len(w.OwnerReferences) != 1 || w.OwnerReferences[0].UID != "uid-bx" {
+		t.Errorf("legacy Workload changed: owners=%v size=%s", w.OwnerReferences, got.String())
+	}
+	if foreign, fw := workloadSize(t, c, "bucket-x"); foreign.Cmp(resource.MustParse("10Gi")) != 0 || fw.OwnerReferences[0].UID != "uid-x" {
+		t.Errorf("held Workload bucket-x changed: owners=%v size=%s", fw.OwnerReferences, foreign.String())
+	}
+}
+
+// A claim without the prefix has no other name to fall back to.
+func TestReconcileBucketClaim_UnprefixedClaimWithHeldNameIsSkipped(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("my-bucket", "uid-mine")
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, bucketWorkloadWithSize("bucket-my-bucket", "bucket-my-bucket", "uid-other", "3Gi")).
+		WithStatusSubresource(monitor).Build()
+	recorder := record.NewFakeRecorder(10)
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s, Recorder: recorder}
+	if err := reconciler.reconcileBucketClaimForMonitor(context.TODO(), monitor, *claim, nil); err != nil {
+		t.Fatalf("reconcileBucketClaimForMonitor returned error: %v", err)
+	}
+
+	if got, w := workloadSize(t, c, "bucket-my-bucket"); got.Cmp(resource.MustParse("3Gi")) != 0 || w.OwnerReferences[0].UID != "uid-other" {
+		t.Errorf("held Workload changed: owners=%v size=%s", w.OwnerReferences, got.String())
+	}
+	list := &cozyv1alpha1.WorkloadList{}
+	if err := c.List(context.TODO(), list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 {
+		t.Errorf("got %d Workloads, want only the held one", len(list.Items))
+	}
+	select {
+	case e := <-recorder.Events:
+		if !strings.Contains(e, "not metered") {
+			t.Errorf("event = %q, want one saying the bucket is not metered", e)
+		}
+	default:
+		t.Error("expected a BucketWorkloadNameTaken event")
+	}
+}
+
+// The legacy Workload can disappear between the lookup and the delete, for
+// example through owner garbage collection; that must not fail the reconcile.
+func TestReconcileBucketApp_LegacyAlreadyGone(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("bucket-cozy-backups", "claim-uid")
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, legacyBucketWorkloadOwnedBy("claim-uid")).
+		WithStatusSubresource(monitor).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == "bucket-bucket-cozy-backups" {
+					if err := c.Delete(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return apierrors.NewNotFound(schema.GroupResource{Group: "cozystack.io", Resource: "workloads"}, obj.GetName())
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	// Reconcile only logs per-claim errors, so check the per-claim result
+	if err := reconciler.reconcileBucketClaimForMonitor(context.TODO(), monitor, *claim, nil); err != nil {
+		t.Fatalf("reconcileBucketClaimForMonitor returned error: %v", err)
+	}
+	if got, _ := workloadSize(t, c, "bucket-cozy-backups"); got.Cmp(resource.MustParse("689Gi")) != 0 {
+		t.Errorf("size = %s, want 689Gi carried over", got.String())
+	}
+}
+
+// A claim's own Workload, with its ownerRef as a live cluster's cache records
+// it (Kind set), must keep being updated rather than look like another claim's.
+func TestReconcileBucketClaim_UpdatesItsOwnWorkload(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("bucket-x", "uid-x")
+	own := bucketWorkloadWithSize("bucket-x", "bucket-x", "uid-x", "1Gi")
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, own).
+		WithStatusSubresource(monitor).Build()
+	recorder := record.NewFakeRecorder(10)
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s, Recorder: recorder}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "bucket-x", Namespace: "tenant-demo"}}
+	if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+
+	_, w := workloadSize(t, c, "bucket-x")
+	if got := w.Labels[workloadMonitorLabel]; got != "bucket-x" {
+		t.Errorf("monitor label = %q, want the Workload updated by its own claim", got)
+	}
+	select {
+	case e := <-recorder.Events:
+		t.Errorf("unexpected event %q for the claim's own Workload", e)
+	default:
+	}
+}
+
+// A Workload that lost its owner references belongs to nobody, so the claim
+// whose name it carries takes it over instead of being blocked by it forever.
+func TestReconcileBucketClaim_AdoptsOwnerlessWorkload(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("bucket-x", "uid-x")
+	orphan := bucketWorkloadWithSize("bucket-x", "bucket-x", "uid-x", "1Gi")
+	orphan.OwnerReferences = nil
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, orphan).
+		WithStatusSubresource(monitor).Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "bucket-x", Namespace: "tenant-demo"}}
+	if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+
+	_, w := workloadSize(t, c, "bucket-x")
+	if len(w.OwnerReferences) != 1 || w.OwnerReferences[0].UID != "uid-x" {
+		t.Errorf("owners = %v, want the claim uid-x", w.OwnerReferences)
+	}
+}
+
+// A controller rolled back to the doubled prefix attaches claim bucket-x to
+// bucket-bucket-x, which by then is the Bucket app "bucket-x"'s renamed
+// Workload. On the next upgrade bucket-x must let go of it, not delete it.
+func TestReconcileBucketApp_ReleasesSharedLegacyWorkload(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("bucket-x", "uid-x")
+	shared := bucketWorkloadWithSize("bucket-bucket-x", "bucket-bucket-x", "uid-bx", "100Gi")
+	shared.OwnerReferences = append(shared.OwnerReferences, metav1.OwnerReference{
+		APIVersion: "objectstorage.k8s.io/v1alpha1", Kind: "BucketClaim", Name: "bucket-x", UID: "uid-x",
+	})
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, shared).
+		WithStatusSubresource(monitor).Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	if err := reconciler.reconcileBucketClaimForMonitor(context.TODO(), monitor, *claim, nil); err != nil {
+		t.Fatalf("reconcileBucketClaimForMonitor returned error: %v", err)
+	}
+
+	got, w := workloadSize(t, c, "bucket-bucket-x")
+	if len(w.OwnerReferences) != 1 || w.OwnerReferences[0].UID != "uid-bx" {
+		t.Errorf("bucket-bucket-x owners = %v, want only uid-bx", w.OwnerReferences)
+	}
+	if got.Cmp(resource.MustParse("100Gi")) != 0 {
+		t.Errorf("bucket-bucket-x size = %s, want 100Gi kept", got.String())
+	}
+	if _, own := workloadSize(t, c, "bucket-x"); own.Status.Resources != nil {
+		if _, ok := own.Status.Resources[resourceS3StorageBytes]; ok {
+			t.Errorf("bucket-x took the other bucket's size: %v", own.Status.Resources)
+		}
+	}
+}
+
+// The legacy Workload can be replaced under the same name between the lookup
+// and the delete; the replacement must survive.
+func TestReconcileBucketApp_KeepsWorkloadThatReplacedLegacy(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("bucket-cozy-backups", "claim-uid")
+	legacy := legacyBucketWorkloadOwnedBy("claim-uid")
+	legacy.UID = "legacy-uid"
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim, legacy).
+		WithStatusSubresource(monitor).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == "bucket-bucket-cozy-backups" {
+					if err := c.Delete(ctx, obj.DeepCopyObject().(client.Object)); err != nil {
+						return err
+					}
+					replacement := bucketWorkloadWithSize("bucket-bucket-cozy-backups", "bucket-bucket-cozy-backups", "other-uid", "5Gi")
+					replacement.UID = "replacement-uid"
+					if err := c.Create(ctx, replacement); err != nil {
+						return err
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	if err := reconciler.reconcileBucketClaimForMonitor(context.TODO(), monitor, *claim, nil); err != nil {
+		t.Fatalf("reconcileBucketClaimForMonitor returned error: %v", err)
+	}
+
+	got, w := workloadSize(t, c, "bucket-bucket-cozy-backups")
+	if len(w.OwnerReferences) != 1 || w.OwnerReferences[0].UID != "other-uid" || got.Cmp(resource.MustParse("5Gi")) != 0 {
+		t.Errorf("replacement Workload changed: owners=%v size=%s", w.OwnerReferences, got.String())
+	}
+}
+
+// When both the new and the legacy name are held by other owners, neither is
+// taken over.
+func TestReconcileBucketClaim_BothNamesHeldIsSkipped(t *testing.T) {
+	s := newTestScheme()
+	monitor, claim := bucketMonitorAndClaim("bucket-x", "uid-bx")
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(monitor, claim,
+			bucketWorkloadWithSize("bucket-x", "x", "uid-x", "10Gi"),
+			bucketWorkloadWithSize("bucket-bucket-x", "other", "uid-other", "20Gi")).
+		WithStatusSubresource(monitor).Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	if err := reconciler.reconcileBucketClaimForMonitor(context.TODO(), monitor, *claim, nil); err != nil {
+		t.Fatalf("reconcileBucketClaimForMonitor returned error: %v", err)
+	}
+
+	for name, owner := range map[string]types.UID{"bucket-x": "uid-x", "bucket-bucket-x": "uid-other"} {
+		if _, w := workloadSize(t, c, name); len(w.OwnerReferences) != 1 || w.OwnerReferences[0].UID != owner {
+			t.Errorf("%s owners = %v, want only %s", name, w.OwnerReferences, owner)
+		}
+	}
+}
+
+func orphanedLegacyWorkload(monitor string) *cozyv1alpha1.Workload {
+	w := legacyBucketWorkloadOwnedBy("gone-uid")
+	w.OwnerReferences = nil
+	w.Labels = map[string]string{workloadMonitorLabel: monitor}
+	return w
+}
+
+// A claim deleted with --cascade=orphan and recreated leaves its legacy
+// Workload without owners; it must not be metered next to the new one.
+func TestReconcileBucketApp_RemovesOrphanedLegacyWorkload(t *testing.T) {
+	c := reconcileBucketApp(t, orphanedLegacyWorkload("bucket-cozy-backups"))
+
+	err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-bucket-cozy-backups", Namespace: "tenant-demo"}, &cozyv1alpha1.Workload{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("expected the orphaned legacy Workload to be deleted, got error %v", err)
+	}
+	if _, w := workloadSize(t, c, "bucket-cozy-backups"); len(w.Status.Resources) != 0 {
+		t.Errorf("sizes carried over from an orphaned legacy Workload: %v", w.Status.Resources)
+	}
+}
+
+func TestReconcileBucketApp_KeepsOrphanOfAnotherMonitor(t *testing.T) {
+	c := reconcileBucketApp(t, orphanedLegacyWorkload("some-other-monitor"))
+
+	if err := c.Get(context.TODO(), types.NamespacedName{Name: "bucket-bucket-cozy-backups", Namespace: "tenant-demo"}, &cozyv1alpha1.Workload{}); err != nil {
+		t.Errorf("expected another monitor's orphan to stay, got error %v", err)
+	}
+}
+
+// Sizes recorded on a Workload the claim did not own yet were not written for
+// it, so the legacy Workload's sizes take precedence.
+func TestReconcileBucketApp_LegacySizeWinsOverOwnerlessNewWorkload(t *testing.T) {
+	stale := bucketWorkloadWithSize("bucket-cozy-backups", "bucket-cozy-backups", "claim-uid", "10Gi")
+	stale.OwnerReferences = nil
+	c := reconcileBucketApp(t, legacyBucketWorkloadOwnedBy("claim-uid"), stale)
+
+	if got, _ := workloadSize(t, c, "bucket-cozy-backups"); got.Cmp(resource.MustParse("689Gi")) != 0 {
+		t.Errorf("size = %s, want the legacy 689Gi over the stale 10Gi", got.String())
+	}
+}
+
+func newBucketClaim(name string, labels map[string]string, class string, ready bool) *cosiv1alpha1.BucketClaim {
+	return &cosiv1alpha1.BucketClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Labels: labels},
+		Spec: cosiv1alpha1.BucketClaimSpec{
+			BucketClassName: class,
+			Protocols:       []cosiv1alpha1.Protocol{cosiv1alpha1.ProtocolS3},
+		},
+		Status: cosiv1alpha1.BucketClaimStatus{BucketReady: ready},
+	}
+}
+
+func reconcileBucketMonitor(t *testing.T, c client.Client, s *runtime.Scheme, withReader bool) *cozyv1alpha1.WorkloadMonitor {
+	t.Helper()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	if withReader {
+		reconciler.DataVolumeReader = c
+	}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "my-bucket", Namespace: "default"}}
+	if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+	updated := &cozyv1alpha1.WorkloadMonitor{}
+	if err := c.Get(context.TODO(), req.NamespacedName, updated); err != nil {
+		t.Fatalf("Failed to get updated WorkloadMonitor: %v", err)
+	}
+	if updated.Status.Operational == nil {
+		t.Fatal("Expected Operational to be set, got nil")
+	}
+	return updated
+}
+
+func newBucketMonitorClient(s *runtime.Scheme, objs ...client.Object) client.Client {
+	monitor := &cozyv1alpha1.WorkloadMonitor{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-bucket", Namespace: "default"},
+		Spec: cozyv1alpha1.WorkloadMonitorSpec{
+			Kind:        "bucket",
+			Type:        "s3",
+			Selector:    map[string]string{"app.kubernetes.io/instance": "my-bucket"},
+			Replicas:    ptr.To[int32](0),
+			MinReplicas: ptr.To[int32](0),
+		},
+	}
+	return fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(append([]client.Object{monitor}, objs...)...).
+		WithStatusSubresource(monitor).
+		Build()
+}
+
+func TestReconcile_BucketClaimDecidesOperational(t *testing.T) {
+	selected := map[string]string{"app.kubernetes.io/instance": "my-bucket"}
+	cases := []struct {
+		name        string
+		claim       *cosiv1alpha1.BucketClaim
+		operational bool
+		message     string
+	}{
+		{"provisioned", newBucketClaim("my-bucket", selected, "tenant-root", true), true, ""},
+		{"not provisioned", newBucketClaim("my-bucket", selected, "tenant-root", false), false, "BucketClaim my-bucket of bucket class tenant-root is not provisioned"},
+		{"not provisioned without a class", newBucketClaim("my-bucket", selected, "", false), false, "BucketClaim my-bucket is not provisioned"},
+		{"outside the selector", newBucketClaim("other", map[string]string{"app.kubernetes.io/instance": "other"}, "tenant-root", false), true, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestScheme()
+			got := reconcileBucketMonitor(t, newBucketMonitorClient(s, tc.claim), s, true)
+			if *got.Status.Operational != tc.operational {
+				t.Errorf("Operational = %v, want %v", *got.Status.Operational, tc.operational)
+			}
+			if got.Status.Message != tc.message {
+				t.Errorf("Message = %q, want %q", got.Status.Message, tc.message)
+			}
+			wantReason := ""
+			if tc.message != "" {
+				wantReason = cozyv1alpha1.WorkloadMonitorReasonBucketClaimNotReady
+			}
+			if got.Status.Reason != wantReason {
+				t.Errorf("Reason = %q, want %q", got.Status.Reason, wantReason)
+			}
+		})
+	}
+}
+
+func TestReconcile_ProvisionedBucketClaimClearsTheVerdict(t *testing.T) {
+	for _, withReader := range []bool{true, false} {
+		t.Run(fmt.Sprintf("dataVolumeReader=%v", withReader), func(t *testing.T) {
+			s := newTestScheme()
+			claim := newBucketClaim("my-bucket", map[string]string{"app.kubernetes.io/instance": "my-bucket"}, "tenant-root", false)
+			c := newBucketMonitorClient(s, claim)
+
+			got := reconcileBucketMonitor(t, c, s, withReader)
+			if *got.Status.Operational || got.Status.Reason != cozyv1alpha1.WorkloadMonitorReasonBucketClaimNotReady {
+				t.Fatalf("before provisioning: Operational = %v, Reason = %q", *got.Status.Operational, got.Status.Reason)
+			}
+
+			stored := &cosiv1alpha1.BucketClaim{}
+			if err := c.Get(context.TODO(), types.NamespacedName{Name: "my-bucket", Namespace: "default"}, stored); err != nil {
+				t.Fatalf("Failed to get BucketClaim: %v", err)
+			}
+			stored.Status.BucketReady = true
+			if err := c.Update(context.TODO(), stored); err != nil {
+				t.Fatalf("Failed to update BucketClaim: %v", err)
+			}
+
+			got = reconcileBucketMonitor(t, c, s, withReader)
+			if !*got.Status.Operational || got.Status.Message != "" || got.Status.Reason != "" {
+				t.Errorf("after provisioning: Operational = %v, Message = %q, Reason = %q", *got.Status.Operational, got.Status.Message, got.Status.Reason)
+			}
+		})
+	}
+}
+
+func TestReconcile_DataVolumeVerdictOutranksBucketClaim(t *testing.T) {
+	s := newTestScheme()
+	selected := map[string]string{"app.kubernetes.io/instance": "my-bucket"}
+	phase := "ImportInProgress"
+	c := newBucketMonitorClient(s,
+		newBucketClaim("my-bucket", selected, "tenant-root", false),
+		newDataVolume("my-bucket", selected, &phase),
+	)
+	got := reconcileBucketMonitor(t, c, s, true)
+	if *got.Status.Operational {
+		t.Error("Operational = true, want false")
+	}
+	if got.Status.Reason != cozyv1alpha1.WorkloadMonitorReasonDataVolumeNotReady {
+		t.Errorf("Reason = %q, want %q", got.Status.Reason, cozyv1alpha1.WorkloadMonitorReasonDataVolumeNotReady)
+	}
+	if got.Status.Message != "DataVolume my-bucket is ImportInProgress" {
+		t.Errorf("Message = %q", got.Status.Message)
+	}
+}
+
+func newJob(name string, labels map[string]string, conditions ...batchv1.JobCondition) *batchv1.Job {
+	return &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Labels: labels},
+		Status:     batchv1.JobStatus{Conditions: conditions},
+	}
+}
+
+func jobFailed(reason, message string) batchv1.JobCondition {
+	return batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: reason, Message: message}
+}
+
+func newJobMonitorClient(s *runtime.Scheme, minReplicas int32, objs ...client.Object) client.Client {
+	monitor := &cozyv1alpha1.WorkloadMonitor{
+		ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "default"},
+		Spec: cozyv1alpha1.WorkloadMonitorSpec{
+			Selector:    map[string]string{"app.kubernetes.io/instance": "db"},
+			MinReplicas: ptr.To(minReplicas),
+		},
+	}
+	return fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(append([]client.Object{monitor}, objs...)...).
+		WithStatusSubresource(monitor).
+		Build()
+}
+
+func reconcileJobMonitor(t *testing.T, c client.Client, s *runtime.Scheme) *cozyv1alpha1.WorkloadMonitor {
+	t.Helper()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s, DataVolumeReader: c}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "db", Namespace: "default"}}
+	if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+	updated := &cozyv1alpha1.WorkloadMonitor{}
+	if err := c.Get(context.TODO(), req.NamespacedName, updated); err != nil {
+		t.Fatalf("Failed to get updated WorkloadMonitor: %v", err)
+	}
+	if updated.Status.Operational == nil {
+		t.Fatal("Expected Operational to be set, got nil")
+	}
+	return updated
+}
+
+func TestReconcile_FailedJobDecidesOperational(t *testing.T) {
+	selected := map[string]string{"app.kubernetes.io/instance": "db", cozyv1alpha1.WorkloadMonitorReportFailureLabel: "true"}
+	cases := []struct {
+		name    string
+		job     *batchv1.Job
+		message string
+	}{
+		{
+			"failed",
+			newJob("db-repair", selected, jobFailed("BackoffLimitExceeded", "Job has reached the specified backoff limit")),
+			"Job db-repair failed: BackoffLimitExceeded: Job has reached the specified backoff limit",
+		},
+		{"failed without a message", newJob("db-repair", selected, jobFailed("DeadlineExceeded", "")), "Job db-repair failed: DeadlineExceeded"},
+		{"failed without a reason", newJob("db-repair", selected, jobFailed("", "")), "Job db-repair failed"},
+		{"succeeded", newJob("db-repair", selected, batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}), ""},
+		{"running", newJob("db-repair", selected), ""},
+		{"Failed condition not true", newJob("db-repair", selected, batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionFalse}), ""},
+		{"outside the selector", newJob("other", map[string]string{"app.kubernetes.io/instance": "other", cozyv1alpha1.WorkloadMonitorReportFailureLabel: "true"}, jobFailed("BackoffLimitExceeded", "")), ""},
+		{"not opted in", newJob("db-1-initdb", map[string]string{"app.kubernetes.io/instance": "db"}, jobFailed("BackoffLimitExceeded", "")), ""},
+		{"opted out", newJob("db-repair", map[string]string{"app.kubernetes.io/instance": "db", cozyv1alpha1.WorkloadMonitorReportFailureLabel: "false"}, jobFailed("BackoffLimitExceeded", "")), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestScheme()
+			got := reconcileJobMonitor(t, newJobMonitorClient(s, 0, tc.job), s)
+			if *got.Status.Operational != (tc.message == "") {
+				t.Errorf("Operational = %v, want %v", *got.Status.Operational, tc.message == "")
+			}
+			if got.Status.Message != tc.message {
+				t.Errorf("Message = %q, want %q", got.Status.Message, tc.message)
+			}
+			wantReason := ""
+			if tc.message != "" {
+				wantReason = cozyv1alpha1.WorkloadMonitorReasonJobFailed
+			}
+			if got.Status.Reason != wantReason {
+				t.Errorf("Reason = %q, want %q", got.Status.Reason, wantReason)
+			}
+		})
+	}
+}
+
+func TestReconcile_FailedJobVerdictClears(t *testing.T) {
+	selected := map[string]string{"app.kubernetes.io/instance": "db", cozyv1alpha1.WorkloadMonitorReportFailureLabel: "true"}
+	for _, tc := range []struct {
+		name  string
+		clear func(c client.Client, job *batchv1.Job) error
+	}{
+		{"deleted", func(c client.Client, job *batchv1.Job) error { return c.Delete(context.TODO(), job) }},
+		{"replaced by a run that succeeded", func(c client.Client, job *batchv1.Job) error {
+			if err := c.Delete(context.TODO(), job); err != nil {
+				return err
+			}
+			return c.Create(context.TODO(), newJob("db-repair", selected, batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestScheme()
+			job := newJob("db-repair", selected, jobFailed("BackoffLimitExceeded", ""))
+			c := newJobMonitorClient(s, 0, job)
+			got := reconcileJobMonitor(t, c, s)
+			if *got.Status.Operational || got.Status.Reason != cozyv1alpha1.WorkloadMonitorReasonJobFailed {
+				t.Fatalf("before: Operational = %v, Reason = %q", *got.Status.Operational, got.Status.Reason)
+			}
+			if err := tc.clear(c, job); err != nil {
+				t.Fatal(err)
+			}
+			got = reconcileJobMonitor(t, c, s)
+			if !*got.Status.Operational || got.Status.Message != "" || got.Status.Reason != "" {
+				t.Errorf("after: Operational = %v, Message = %q, Reason = %q", *got.Status.Operational, got.Status.Message, got.Status.Reason)
+			}
+		})
+	}
+}
+
+func TestReconcile_StaleFailedJobVerdictClearsWithoutDataVolumeReader(t *testing.T) {
+	s := newTestScheme()
+	monitor := &cozyv1alpha1.WorkloadMonitor{
+		ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "default"},
+		Spec:       cozyv1alpha1.WorkloadMonitorSpec{Selector: map[string]string{"app.kubernetes.io/instance": "db"}},
+		Status: cozyv1alpha1.WorkloadMonitorStatus{
+			Operational: ptr.To(false),
+			Message:     "Job db-repair failed: BackoffLimitExceeded",
+			Reason:      cozyv1alpha1.WorkloadMonitorReasonJobFailed,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(monitor).WithStatusSubresource(monitor).Build()
+	reconciler := &WorkloadMonitorReconciler{Client: c, Scheme: s}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "db", Namespace: "default"}}
+	if _, err := reconciler.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+	got := &cozyv1alpha1.WorkloadMonitor{}
+	if err := c.Get(context.TODO(), req.NamespacedName, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Operational == nil || !*got.Status.Operational || got.Status.Message != "" || got.Status.Reason != "" {
+		t.Errorf("Operational = %v, Message = %q, Reason = %q, want true and both cleared", got.Status.Operational, got.Status.Message, got.Status.Reason)
+	}
+}
+
+func TestReconcile_FailedJobPrecedence(t *testing.T) {
+	selected := map[string]string{"app.kubernetes.io/instance": "db", cozyv1alpha1.WorkloadMonitorReportFailureLabel: "true"}
+	failed := newJob("db-repair", selected, jobFailed("BackoffLimitExceeded", ""))
+	importing := "ImportInProgress"
+	cases := []struct {
+		name        string
+		minReplicas int32
+		objs        []client.Object
+		reason      string
+		message     string
+	}{
+		{"below minReplicas", 1, []client.Object{failed}, cozyv1alpha1.WorkloadMonitorReasonJobFailed, "Job db-repair failed: BackoffLimitExceeded"},
+		{"outranks an unprovisioned BucketClaim", 0, []client.Object{failed, newBucketClaim("db", selected, "", false)}, cozyv1alpha1.WorkloadMonitorReasonJobFailed, "Job db-repair failed: BackoffLimitExceeded"},
+		{"outranked by a DataVolume verdict", 0, []client.Object{failed, newDataVolume("db", selected, &importing)}, cozyv1alpha1.WorkloadMonitorReasonDataVolumeNotReady, "DataVolume db is ImportInProgress"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestScheme()
+			got := reconcileJobMonitor(t, newJobMonitorClient(s, tc.minReplicas, tc.objs...), s)
+			if *got.Status.Operational {
+				t.Error("Operational = true, want false")
+			}
+			if got.Status.Reason != tc.reason || got.Status.Message != tc.message {
+				t.Errorf("Reason = %q, Message = %q, want %q, %q", got.Status.Reason, got.Status.Message, tc.reason, tc.message)
+			}
+		})
+	}
+}
+
+func TestFailedJobsMessage(t *testing.T) {
+	failed := jobFailed("BackoffLimitExceeded", "")
+	complete := batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}
+	ownedBy := func(job *batchv1.Job, uid types.UID, created time.Time) batchv1.Job {
+		job.OwnerReferences = []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: "backup", UID: uid, Controller: ptr.To(true)}}
+		job.CreationTimestamp = metav1.NewTime(created)
+		return *job
+	}
+	now := time.Now()
+	cases := []struct {
+		name string
+		jobs []batchv1.Job
+		want string
+	}{
+		{
+			"sorted by name",
+			[]batchv1.Job{*newJob("b", nil, failed), *newJob("a", nil, failed)},
+			"Job a failed: BackoffLimitExceeded; Job b failed: BackoffLimitExceeded",
+		},
+		{
+			"bounded",
+			[]batchv1.Job{*newJob("e", nil, failed), *newJob("d", nil, failed), *newJob("c", nil, failed), *newJob("b", nil, failed), *newJob("a", nil, failed)},
+			"Job a failed: BackoffLimitExceeded; Job b failed: BackoffLimitExceeded; Job c failed: BackoffLimitExceeded; 2 more Jobs failed",
+		},
+		{
+			"a later run of the same controller succeeded",
+			[]batchv1.Job{ownedBy(newJob("backup-1", nil, failed), "cron", now.Add(-time.Hour)), ownedBy(newJob("backup-2", nil, complete), "cron", now)},
+			"",
+		},
+		{
+			"the latest run of the controller failed",
+			[]batchv1.Job{ownedBy(newJob("backup-1", nil, complete), "cron", now.Add(-time.Hour)), ownedBy(newJob("backup-2", nil, failed), "cron", now)},
+			"Job backup-2 failed: BackoffLimitExceeded",
+		},
+		{
+			"being deleted",
+			[]batchv1.Job{func() batchv1.Job {
+				j := newJob("a", nil, failed)
+				j.DeletionTimestamp = ptr.To(metav1.NewTime(now))
+				return *j
+			}()},
+			"",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := failedJobsMessage(tc.jobs); got != tc.want {
+				t.Errorf("failedJobsMessage = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStripJobKeepsWhatTheMonitorReads(t *testing.T) {
+	job := newJob("db-repair", map[string]string{"app.kubernetes.io/instance": "db"}, jobFailed("BackoffLimitExceeded", "limit"))
+	job.OwnerReferences = []metav1.OwnerReference{{Name: "owner", UID: "u", Controller: ptr.To(true)}}
+	job.ResourceVersion = "7"
+	job.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kube-controller-manager"}}
+	job.Spec.Template.Spec.Containers = []corev1.Container{{Name: "repair", Image: "postgres"}}
+
+	out, err := stripJob(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := out.(*batchv1.Job)
+	if got.Name != job.Name || got.Namespace != job.Namespace || got.ResourceVersion != "7" ||
+		len(got.Labels) != 1 || len(got.OwnerReferences) != 1 || failedJobsMessage([]batchv1.Job{*got}) != "Job db-repair failed: BackoffLimitExceeded: limit" {
+		t.Errorf("stripped Job lost what the monitor reads: %+v", got)
+	}
+	if len(got.ManagedFields) != 0 || len(got.Spec.Template.Spec.Containers) != 0 {
+		t.Errorf("stripped Job kept its spec or managed fields: %+v", got)
 	}
 }

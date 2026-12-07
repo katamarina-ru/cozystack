@@ -1,0 +1,12 @@
+--- a/charts/cluster-api-operator/templates/deployment.yaml
++++ b/charts/cluster-api-operator/templates/deployment.yaml
+@@ -95,6 +95,9 @@
+         - --contention-profiling={{ $.Values.contentionProfiling }}
+         {{- end }}
+         {{- end }}
++        {{- with .Values.syncPeriod }}
++        - --sync-period={{ . }}
++        {{- end }}
+         command:
+         - /manager
+         {{- with .Values.image.manager }}

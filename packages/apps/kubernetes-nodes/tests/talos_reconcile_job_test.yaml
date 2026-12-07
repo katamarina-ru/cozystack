@@ -18,6 +18,9 @@ release:
   name: kubernetes-nodes-myk8s-md0
   namespace: tenant-test
 set:
+  # Pinned rather than tracking the chart default: the template-name hashes
+  # below were computed from this release, so a Talos bump leaves it alone.
+  talos.version: v1.13.12
   cluster: myk8s
   _cluster:
     cluster-domain: cozy.local
@@ -43,7 +46,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].env[?(@.name=="TCT_NAME")].value
-          value: kubernetes-myk8s-md0-ffdbe1
+          value: kubernetes-myk8s-md0-a9467e
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'name: \$\{TCT_NAME\}'
@@ -77,4 +80,4 @@ tests:
       # Same literal as the paired test in nodegroup_test.yaml.
       - equal:
           path: spec.template.spec.containers[0].env[?(@.name=="TCT_NAME")].value
-          value: kubernetes-myk8s-md0-0f8081
+          value: kubernetes-myk8s-md0-069deb

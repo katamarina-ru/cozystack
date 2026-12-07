@@ -14,6 +14,7 @@ release:
   namespace: tenant-test
 
 set:
+  talos.version: v1.13.0
   cluster: myk8s
   _cluster:
     cluster-domain: cozy.local
@@ -74,7 +75,7 @@ kubernetesProvider:
     - kind: DataVolume
       apiVersion: cdi.kubevirt.io/v1beta1
       metadata:
-        name: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+        name: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         namespace: cozy-public
       spec:
         storage:
@@ -90,7 +91,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.source.pvc.name
-          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.6
+          value: talos-worker-ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515-v1.13.0
         documentSelector: {path: kind, value: KubevirtMachineTemplate}
       # The same resolved name reaches the disk, so the class the render picked and
       # the class the disk binds on cannot diverge. Concatenation would surface here
@@ -113,4 +114,23 @@ tests:
           version: v1.0.0
     asserts:
       - failedTemplate:
-          errorPattern: 'requested golden DataVolume "talos-worker-elsewhere-v1\.0\.0" not found'
+          errorPattern: 'requested golden image "talos-worker-elsewhere-v1\.0\.0" not found'
+
+  # CDI reads only the GA annotation when it picks a class itself, so a newer
+  # class carrying only the beta one does not displace a GA default.
+  - it: prefers a GA default over a newer class with only the beta annotation
+    kubernetesProvider:
+      objects:
+        - kind: StorageClass
+          apiVersion: storage.k8s.io/v1
+          metadata:
+            name: beta-only
+            creationTimestamp: "2026-09-01T00:00:00Z"
+            annotations:
+              storageclass.beta.kubernetes.io/is-default-class: "true"
+    asserts:
+      - notFailedTemplate: {}
+      - equal:
+          path: spec.template.spec.virtualMachineTemplate.spec.dataVolumeTemplates[0].spec.storage.storageClassName
+          value: new
+        documentSelector: {path: kind, value: KubevirtMachineTemplate}

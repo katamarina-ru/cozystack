@@ -29,8 +29,10 @@ type ConfigSpec struct {
 	// Enable external access from outside the cluster.
 	// +kubebuilder:default:=false
 	External bool `json:"external"`
-	// Host used to substitute into generated URLs.
+	// Host used to substitute into generated URLs: a DNS name, an IPv4 address or an IPv6 address.
 	// +kubebuilder:default:=""
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^(([A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?)*)|[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*)?$"
 	Host string `json:"host"`
 	// Users configuration map.
 	// +kubebuilder:default:={}
@@ -38,6 +40,10 @@ type ConfigSpec struct {
 	// List of externalIPs for service. Optional. If not specified, will use LoadBalancer service by default.
 	// +kubebuilder:default:={}
 	ExternalIPs []string `json:"externalIPs,omitempty"`
+	// Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.
+	// +kubebuilder:default:=""
+	// +kubebuilder:validation:MaxLength=63
+	SchedulingClass string `json:"schedulingClass"`
 }
 
 type Resources struct {

@@ -17,6 +17,9 @@ type Config struct {
 }
 
 type ConfigSpec struct {
+	// FoundationDB major.minor version to deploy
+	// +kubebuilder:default:="v7.3"
+	Version Version `json:"version"`
 	// Cluster configuration.
 	// +kubebuilder:default:={}
 	Cluster Cluster `json:"cluster"`
@@ -47,6 +50,10 @@ type ConfigSpec struct {
 	// Enable automatic pod replacements.
 	// +kubebuilder:default:=true
 	AutomaticReplacements bool `json:"automaticReplacements"`
+	// Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.
+	// +kubebuilder:default:=""
+	// +kubebuilder:validation:MaxLength=63
+	SchedulingClass string `json:"schedulingClass"`
 }
 
 type Backup struct {
@@ -64,12 +71,15 @@ type Backup struct {
 type BackupS3 struct {
 	// DEPRECATED S3 bucket name.
 	// +kubebuilder:default:=""
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^([a-z0-9][a-z0-9.-]*[a-z0-9])?$"
 	Bucket string `json:"bucket"`
 	// DEPRECATED S3 credentials.
 	// +kubebuilder:default:={}
 	Credentials BackupS3Credentials `json:"credentials"`
 	// DEPRECATED S3 endpoint URL.
 	// +kubebuilder:default:=""
+	// +kubebuilder:validation:Pattern="^[^\\s\"'$`\\x5c;&|<>(){}]*$"
 	Endpoint string `json:"endpoint"`
 	// DEPRECATED S3 region.
 	// +kubebuilder:default:="us-east-1"
@@ -98,17 +108,18 @@ type Cluster struct {
 	// Storage engine (ssd-2, ssd-redwood-v1, ssd-rocksdb-v1, memory).
 	// +kubebuilder:default:="ssd-2"
 	StorageEngine string `json:"storageEngine"`
-	// Version of FoundationDB to use.
-	// +kubebuilder:default:="7.3.63"
-	Version string `json:"version"`
 }
 
 type ClusterFaultDomain struct {
 	// Fault domain key.
 	// +kubebuilder:default:="kubernetes.io/hostname"
+	// +kubebuilder:validation:MaxLength=317
+	// +kubebuilder:validation:Pattern="^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
 	Key string `json:"key"`
 	// Fault domain value source.
 	// +kubebuilder:default:="spec.nodeName"
+	// +kubebuilder:validation:MaxLength=317
+	// +kubebuilder:validation:Pattern="^[A-Za-z0-9_.$'\\[\\]/-]*$"
 	ValueFrom string `json:"valueFrom"`
 }
 
@@ -152,6 +163,8 @@ type Storage struct {
 	Size resource.Quantity `json:"size"`
 	// Storage class (if not set, uses cluster default).
 	// +kubebuilder:default:=""
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storageClass is immutable"
 	StorageClass string `json:"storageClass"`
 }
@@ -161,3 +174,6 @@ type ImageType string
 
 // +kubebuilder:validation:Enum="t1.nano";"t1.micro";"t1.small";"t1.medium";"t1.large";"t1.xlarge";"t1.2xlarge";"t1.4xlarge";"c1.nano";"c1.micro";"c1.small";"c1.medium";"c1.large";"c1.xlarge";"c1.2xlarge";"c1.4xlarge";"s1.nano";"s1.micro";"s1.small";"s1.medium";"s1.large";"s1.xlarge";"s1.2xlarge";"s1.4xlarge";"u1.nano";"u1.micro";"u1.small";"u1.medium";"u1.large";"u1.xlarge";"u1.2xlarge";"u1.4xlarge";"m1.nano";"m1.micro";"m1.small";"m1.medium";"m1.large";"m1.xlarge";"m1.2xlarge";"m1.4xlarge";"nano";"micro";"small";"medium";"large";"xlarge";"2xlarge"
 type ResourcesPreset string
+
+// +kubebuilder:validation:Enum="v7.4";"v7.3"
+type Version string

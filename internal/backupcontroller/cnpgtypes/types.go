@@ -75,6 +75,10 @@ type ClusterList struct {
 }
 
 type ClusterSpec struct {
+	// ImageName is read, never patched: the backup driver records the image
+	// family the data directory runs on. Empty means CNPG's default
+	// postgresql image.
+	ImageName string                  `json:"imageName,omitempty"`
 	Backup    *BackupConfiguration    `json:"backup,omitempty"`
 	Bootstrap *BootstrapConfiguration `json:"bootstrap,omitempty"`
 	// Plugins wires CNPG-I plugins (here barman-cloud) onto the Cluster. The
@@ -95,7 +99,8 @@ type PluginConfiguration struct {
 }
 
 type ClusterStatus struct {
-	Phase string `json:"phase,omitempty"`
+	Phase       string `json:"phase,omitempty"`
+	PhaseReason string `json:"phaseReason,omitempty"`
 }
 
 type BackupConfiguration struct {
@@ -247,4 +252,7 @@ type BackupStatus struct {
 	// microsecond.
 	BackupID  string       `json:"backupId,omitempty"`
 	StoppedAt *metav1.Time `json:"stoppedAt,omitempty"`
+	// MajorVersion is the PostgreSQL major the backup was taken on. Zero on
+	// a Backup written by a CNPG release that predates the field.
+	MajorVersion int `json:"majorVersion,omitempty"`
 }

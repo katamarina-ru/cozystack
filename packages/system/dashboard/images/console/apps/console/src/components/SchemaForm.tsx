@@ -4,17 +4,21 @@ import validator from "@rjsf/validator-ajv8"
 import { getDefaultFormState } from "@rjsf/utils"
 import type { RJSFSchema, UiSchema, TemplatesType } from "@rjsf/utils"
 import { keysOrderToUiSchema, sanitizeSchema } from "../lib/keys-order.ts"
+import { focusFirstError } from "@/lib/focus-first-error.ts"
+import { RJSF_ID_PREFIX, RJSF_ID_SEPARATOR } from "../lib/rjsf-ids.ts"
 import { addSensitiveStringWidgets } from "../lib/sensitive-fields.ts"
 import {
   IMMUTABLE_HELP_TEXT,
   findImmutablePaths,
   type ImmutablePath,
 } from "../lib/immutable-paths.ts"
-import { customTemplates, customWidgets } from "./rjsf-templates.tsx"
+import { customTemplates, customWidgets } from "./rjsf-registry.ts"
 import { addDynamicOptionWidgets } from "../lib/dynamic-options.ts"
 import { AdditionalPropertiesField } from "./AdditionalPropertiesField.tsx"
+import { FreeformObjectField } from "./FreeformObjectField.tsx"
 import { ResourceQuotasField } from "./ResourceQuotasField.tsx"
 import { SourceField } from "./SourceField.tsx"
+import { serverFormStateBehavior, withoutSchemaDefaults } from "../lib/server-form.ts"
 import "./schema-form.css"
 
 /**
@@ -27,7 +31,7 @@ import "./schema-form.css"
 function addAdditionalPropertiesWidgets(schema: RJSFSchema, uiSchema: UiSchema = {}): UiSchema {
   if (!schema || typeof schema !== "object") return uiSchema
 
-  const properties = (schema as any).properties
+  const properties = schema.properties
   if (!properties || typeof properties !== "object") return uiSchema
 
   const result = { ...uiSchema }
@@ -65,6 +69,14 @@ function bindAdditionalProperties(
   uiNode: UiSchema | undefined,
 ): UiSchema | undefined {
   const node: SchemaNode = fieldSchema
+
+  if (
+    node.type === "object" &&
+    (!node.properties || Object.keys(node.properties).length === 0) &&
+    node.additionalProperties === true
+  ) {
+    return { ...uiNode, "ui:field": "FreeformObjectField" }
+  }
 
   const isAdditionalPropertiesMap =
     node.type === "object" &&
@@ -204,6 +216,13 @@ interface SchemaFormProps {
    * flows.
    */
   immutableMode?: "enforce" | "off"
+  defaulting?: "schema" | "server"
+  /**
+   * Whether a dropdown selects its server-marked default when its field is
+   * empty. Turned off when the form could not start from the server's values,
+   * where the API fills an omitted field with the platform's default instead.
+   */
+  autoSelectDefaults?: boolean
 }
 
 export interface SchemaFormHandle {
@@ -223,6 +242,8 @@ export const SchemaForm = forwardRef<SchemaFormHandle, SchemaFormProps>(function
   onChange,
   children,
   immutableMode,
+  defaulting = "schema",
+  autoSelectDefaults = true,
 }: SchemaFormProps, ref) {
   const formRef = useRef<Form>(null)
   useImperativeHandle(
@@ -245,8 +266,8 @@ export const SchemaForm = forwardRef<SchemaFormHandle, SchemaFormProps>(function
   }, [openAPISchema])
 
   const schema = useMemo<RJSFSchema>(
-    () => sanitizeSchema(parsedSchema) as RJSFSchema,
-    [parsedSchema],
+    () => sanitizeSchema(defaulting === "server" ? withoutSchemaDefaults(parsedSchema) : parsedSchema) as RJSFSchema,
+    [parsedSchema, defaulting],
   )
 
   const onChangeRef = useRef(onChange)
@@ -262,12 +283,13 @@ export const SchemaForm = forwardRef<SchemaFormHandle, SchemaFormProps>(function
   // getDefaultFormState would re-emit defaults computed from the stale initial
   // formData and wipe whatever the user already typed.
   useEffect(() => {
+    if (defaulting === "server") return
     if (!schema || Object.keys(schema).length === 0) return
     if (emittedSchemaRef.current === schema) return
     emittedSchemaRef.current = schema
     const defaults = getDefaultFormState(validator, schema, formDataRef.current ?? {}, schema)
     onChangeRef.current(defaults)
-  }, [schema])
+  }, [schema, defaulting])
 
   const immutablePaths = useMemo<ImmutablePath[]>(
     () => (immutableMode === "enforce" ? findImmutablePaths(parsedSchema) : []),
@@ -299,7 +321,9 @@ export const SchemaForm = forwardRef<SchemaFormHandle, SchemaFormProps>(function
     // Override resourceQuotas field with structured quota editor.
     // Scoped to schemas where resourceQuotas has additionalProperties: {type: "string"}
     // (the cozystack-tenants chart shape) to avoid activating on unrelated CRDs.
-    const rqSchema = (schema as any).properties?.resourceQuotas
+    const rqSchema = schema.properties?.resourceQuotas as
+      | { additionalProperties?: { type?: unknown } }
+      | undefined
     if (rqSchema && rqSchema.additionalProperties?.type === "string") {
       withSensitive.resourceQuotas = {
         ...withSensitive.resourceQuotas,
@@ -313,6 +337,7 @@ export const SchemaForm = forwardRef<SchemaFormHandle, SchemaFormProps>(function
   const customFields = useMemo(
     () => ({
       AdditionalPropertiesField: AdditionalPropertiesField,
+      FreeformObjectField: FreeformObjectField,
       ResourceQuotasField: ResourceQuotasField,
       SourceField: SourceField,
     }),
@@ -338,6 +363,7 @@ export const SchemaForm = forwardRef<SchemaFormHandle, SchemaFormProps>(function
         schema={schema}
         uiSchema={uiSchema}
         formData={formData}
+        experimental_defaultFormStateBehavior={defaulting === "server" ? serverFormStateBehavior : undefined}
         validator={validator}
         templates={templatesWithoutSubmit}
         widgets={customWidgets}
@@ -346,10 +372,15 @@ export const SchemaForm = forwardRef<SchemaFormHandle, SchemaFormProps>(function
         // choice made elsewhere in the form — the VMs of the import source the
         // user just picked. Handing the whole object down is what lets an
         // option source name reference a sibling field.
-        formContext={{ rootFormData: formData }}
+        formContext={{ rootFormData: formData, serverDefaults: defaulting === "server", autoSelectDefaults }}
         onChange={(e) => onChange(e.formData)}
         liveValidate={false}
         showErrorList={false}
+        idPrefix={RJSF_ID_PREFIX}
+        idSeparator={RJSF_ID_SEPARATOR}
+        focusOnFirstError={(error) =>
+          focusFirstError(error, RJSF_ID_PREFIX, RJSF_ID_SEPARATOR)
+        }
       >
         {children}
       </Form>

@@ -19,6 +19,7 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -44,12 +45,14 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
+	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/warning"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	fluxshard "github.com/cozystack/cozystack/internal/fluxshardoperator"
+	"github.com/cozystack/cozystack/pkg/apis/apps/defaulting"
 	"github.com/cozystack/cozystack/pkg/apis/apps/presets"
 	appsv1alpha1 "github.com/cozystack/cozystack/pkg/apis/apps/v1alpha1"
 	"github.com/cozystack/cozystack/pkg/apis/apps/validation"
@@ -57,9 +60,9 @@ import (
 	"github.com/cozystack/cozystack/pkg/registry"
 	fieldfilter "github.com/cozystack/cozystack/pkg/registry/fields"
 	"github.com/cozystack/cozystack/pkg/registry/sorting"
-	internalapiext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	apiextvalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 
 	// Importing API errors package to construct appropriate error responses
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -91,16 +94,21 @@ const (
 
 // REST implements the RESTStorage interface for Application resources
 type REST struct {
-	c             client.Client
-	w             client.WithWatch
-	gvr           schema.GroupVersionResource
-	gvk           schema.GroupVersionKind
-	kindName      string
-	singularName  string
-	releaseConfig config.ReleaseConfig
-	specSchema    *structuralschema.Structural
-	nameSchema    *validation.NameSchema
-	nameSchemaErr error
+	c                 client.Client
+	w                 client.WithWatch
+	defaultsReader    client.Reader
+	defaultsReadLimit time.Duration
+	gvr               schema.GroupVersionResource
+	gvk               schema.GroupVersionKind
+	kindName          string
+	singularName      string
+	releaseConfig     config.ReleaseConfig
+	specSchema        *structuralschema.Structural
+	nameSchema        *validation.NameSchema
+	nameSchemaErr     error
+	defaultsValidator apiextvalidation.SchemaCreateValidator
+	defaultsSchema    *apiextv1.JSONSchemaProps
+	defaultsSchemaErr error
 }
 
 // buildSpecSchema parses an OpenAPI-v3 JSON schema string and returns the
@@ -110,30 +118,11 @@ type REST struct {
 // errors — callers can decide whether to log-and-continue (NewREST does)
 // or fail hard (tests do).
 func buildSpecSchema(raw string) (*structuralschema.Structural, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	var v1js apiextv1.JSONSchemaProps
-	if err := json.Unmarshal([]byte(raw), &v1js); err != nil {
-		return nil, fmt.Errorf("unmarshal v1 OpenAPI schema: %w", err)
-	}
-	scheme := runtime.NewScheme()
-	_ = internalapiext.AddToScheme(scheme)
-	_ = apiextv1.AddToScheme(scheme)
-	var ijs internalapiext.JSONSchemaProps
-	if err := scheme.Convert(&v1js, &ijs, nil); err != nil {
-		return nil, fmt.Errorf("convert v1->internal JSONSchemaProps: %w", err)
-	}
-	s, err := structuralschema.NewStructural(&ijs)
-	if err != nil {
-		return nil, fmt.Errorf("build structural schema: %w", err)
-	}
-	return s, nil
+	return defaulting.BuildSchema(raw)
 }
 
 // NewREST creates a new REST storage for Application with specific configuration
-func NewREST(c client.Client, w client.WithWatch, config *config.Resource) *REST {
+func NewREST(c client.Client, w client.WithWatch, defaultsReader client.Reader, config *config.Resource) *REST {
 	specSchema, err := buildSpecSchema(config.Application.OpenAPISchema)
 	if err != nil {
 		klog.Errorf("Failed to build spec schema: %v", err)
@@ -144,10 +133,13 @@ func NewREST(c client.Client, w client.WithWatch, config *config.Resource) *REST
 		klog.Errorf("ApplicationDefinition for %s declares an invalid %s, refusing to create %s objects until it is fixed: %v",
 			config.Application.Kind, appsv1alpha1.NameSchemaExtension, config.Application.Kind, nameSchemaErr)
 	}
+	defaultsValidator, defaultsSchemaErr := buildInstallationDefaultsValidator(config.Application.OpenAPISchema)
 
 	return &REST{
-		c: c,
-		w: w,
+		c:                 c,
+		w:                 w,
+		defaultsReader:    defaultsReader,
+		defaultsReadLimit: installationDefaultsReadTimeout,
 		gvr: schema.GroupVersionResource{
 			Group:    appsv1alpha1.GroupName,
 			Version:  "v1alpha1",
@@ -157,12 +149,15 @@ func NewREST(c client.Client, w client.WithWatch, config *config.Resource) *REST
 			Group:   appsv1alpha1.GroupName,
 			Version: "v1alpha1",
 		}.WithKind(config.Application.Kind),
-		kindName:      config.Application.Kind,
-		singularName:  config.Application.Singular,
-		releaseConfig: config.Release,
-		specSchema:    specSchema,
-		nameSchema:    nameSchema,
-		nameSchemaErr: nameSchemaErr,
+		kindName:          config.Application.Kind,
+		singularName:      config.Application.Singular,
+		releaseConfig:     config.Release,
+		specSchema:        specSchema,
+		nameSchema:        nameSchema,
+		nameSchemaErr:     nameSchemaErr,
+		defaultsValidator: defaultsValidator,
+		defaultsSchema:    parseDefaultsSchema(config.Application.OpenAPISchema),
+		defaultsSchemaErr: defaultsSchemaErr,
 	}
 }
 
@@ -184,6 +179,8 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 		return nil, fmt.Errorf("expected *appsv1alpha1.Application object, got %T", obj)
 	}
 
+	app = app.DeepCopy()
+
 	// Validate Application name format (DNS-1035 plus any kind-specific rules)
 	if errs := r.validateNameFormat(app.Name); len(errs) > 0 {
 		return nil, apierrors.NewInvalid(r.gvk.GroupKind(), app.Name, errs)
@@ -192,6 +189,14 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 	// Validate name length against Helm release and label limits
 	if nameLenErrs := r.validateNameLength(app.Name); len(nameLenErrs) > 0 {
 		return nil, apierrors.NewInvalid(r.gvk.GroupKind(), app.Name, nameLenErrs)
+	}
+
+	if err := r.applyInstallationDefaults(ctx, app); err != nil {
+		if apierrors.IsBadRequest(err) {
+			return nil, err
+		}
+		klog.Warningf("Skipping installation defaults for %s: %v", r.gvr.Resource, err)
+		warning.AddWarning(ctx, "", "Installation defaults could not be applied; continuing without them")
 	}
 
 	// For Tenant applications, also validate that the computed workload
@@ -210,9 +215,23 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 		}
 	}
 
+	if err := r.validateWorkloadMemory(app, nil); err != nil {
+		return nil, err
+	}
+
 	// Validate that values don't contain reserved keys (starting with "_")
 	if err := validateNoInternalKeys(app.Spec); err != nil {
 		return nil, apierrors.NewBadRequest(err.Error())
+	}
+
+	// Omission permits a chart default; explicit null suppresses it in Helm.
+	// Normalize only repairable fields before admission and persistence.
+	emptied, err := r.normalizeSpecNulls(app)
+	if err != nil {
+		return nil, apierrors.NewBadRequest(fmt.Sprintf("failed to normalize spec: %v", err))
+	}
+	if len(emptied) > 0 {
+		warning.AddWarning(ctx, "", emptyFieldsWarning(emptied))
 	}
 
 	r.warnLegacyPresets(app)
@@ -228,7 +247,7 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 	// this hook explicitly — unlike genericregistry.Store, which
 	// wires it automatically.
 	if createValidation != nil {
-		if err := createValidation(ctx, obj); err != nil {
+		if err := createValidation(ctx, app); err != nil {
 			return nil, err
 		}
 	}
@@ -252,6 +271,7 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 	helmRelease.Labels[ApplicationGroupLabel] = r.gvk.Group
 	helmRelease.Labels[ApplicationNameLabel] = app.Name
 	// Note: Annotations from config are not handled as r.releaseConfig.Annotations is undefined
+	markForSeeding(helmRelease)
 
 	klog.V(6).Infof("Creating HelmRelease %s in namespace %s", helmRelease.Name, app.Namespace)
 
@@ -277,47 +297,34 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 
 // Get retrieves an Application by converting the corresponding HelmRelease
 func (r *REST) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
+	app, _, err := r.applicationSnapshot(ctx, name, options, r.c)
+	if err != nil {
+		return nil, err
+	}
+	return app, nil
+}
+
+func (r *REST) applicationSnapshot(ctx context.Context, name string, options *metav1.GetOptions, reader client.Reader) (*appsv1alpha1.Application, *helmv2.HelmRelease, error) {
 	namespace, err := r.getNamespace(ctx)
 	if err != nil {
-		klog.Errorf("Failed to get namespace: %v", err)
-		return nil, err
+		return nil, nil, err
 	}
-
-	klog.V(6).Infof("Attempting to retrieve resource %s of type %s in namespace %s", name, r.gvr.Resource, namespace)
-
-	// Get the corresponding HelmRelease using the new prefix
-	helmReleaseName := r.releaseConfig.Prefix + name
 	helmRelease := &helmv2.HelmRelease{}
-	err = r.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: helmReleaseName}, helmRelease, &client.GetOptions{Raw: options})
-	if err != nil {
-		klog.Errorf("Error retrieving HelmRelease for resource %s: %v", name, err)
-
-		// Check if the error is a NotFound error
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: r.releaseConfig.Prefix + name}, helmRelease, &client.GetOptions{Raw: options}); err != nil {
 		if apierrors.IsNotFound(err) {
-			// Return a NotFound error for the Application resource instead of HelmRelease
-			return nil, apierrors.NewNotFound(r.gvr.GroupResource(), name)
+			return nil, nil, apierrors.NewNotFound(r.gvr.GroupResource(), name)
 		}
-
-		// For other errors, return them as-is
-		return nil, err
+		return nil, nil, err
 	}
-
-	// Check if HelmRelease has required labels
 	if !r.hasRequiredApplicationLabels(helmRelease) {
-		klog.Errorf("HelmRelease %s does not match the required application labels", helmReleaseName)
-		// Return a NotFound error for the Application resource
-		return nil, apierrors.NewNotFound(r.gvr.GroupResource(), name)
+		return nil, nil, apierrors.NewNotFound(r.gvr.GroupResource(), name)
 	}
-
-	// Convert HelmRelease to Application
+	snapshot := helmRelease.DeepCopy()
 	convertedApp, err := r.ConvertHelmReleaseToApplication(ctx, helmRelease)
 	if err != nil {
-		klog.Errorf("Conversion error from HelmRelease to Application for resource %s: %v", name, err)
-		return nil, fmt.Errorf("conversion error: %v", err)
+		return nil, nil, fmt.Errorf("conversion error: %v", err)
 	}
-
-	klog.V(6).Infof("Successfully retrieved and converted resource %s of kind %s", name, r.gvr.Resource)
-	return &convertedApp, nil
+	return &convertedApp, snapshot, nil
 }
 
 // List retrieves a list of Applications by converting HelmReleases
@@ -500,12 +507,50 @@ func (r *REST) List(ctx context.Context, options *metainternalversion.ListOption
 
 // Update updates an existing Application by converting it to a HelmRelease
 func (r *REST) Update(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions) (runtime.Object, bool, error) {
-	// Retrieve the existing Application
-	oldObj, err := r.Get(ctx, name, &metav1.GetOptions{})
+	var result runtime.Object
+	var created, retryable bool
+	preconditions := objInfo.Preconditions()
+	if preconditions != nil {
+		preconditions = preconditions.DeepCopy()
+	}
+	// A conflict invalidates the admission snapshot, not just the write's version.
+	err := retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return retryable && apierrors.IsConflict(err)
+	}, func() error {
+		var err error
+		result, retryable, err = r.updateAttempt(ctx, name, objInfo, preconditions, createValidation, updateValidation, forceAllowCreate, options, &created)
+		return err
+	})
+	return result, created, err
+}
+
+func (r *REST) checkUpdatePreconditions(name string, preconditions *metav1.Preconditions, app *appsv1alpha1.Application) error {
+	if preconditions == nil {
+		return nil
+	}
+	check := storage.Preconditions{UID: preconditions.UID}
+	if app.ResourceVersion == "" {
+		check.ResourceVersion = preconditions.ResourceVersion
+	} else if preconditions.ResourceVersion != nil {
+		if err := r.checkResourceVersion(name, *preconditions.ResourceVersion, app.ResourceVersion); err != nil {
+			return err
+		}
+	}
+	if err := check.Check(name, app); err != nil {
+		return apierrors.NewConflict(r.gvr.GroupResource(), name, err)
+	}
+	return nil
+}
+
+func (r *REST) updateAttempt(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, preconditions *metav1.Preconditions, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions, created *bool) (runtime.Object, bool, error) {
+	oldObj, snapshot, err := r.applicationSnapshot(ctx, name, &metav1.GetOptions{}, r.w)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			if !forceAllowCreate {
 				return nil, false, err
+			}
+			if preconditionErr := r.checkUpdatePreconditions(name, preconditions, &appsv1alpha1.Application{}); preconditionErr != nil {
+				return nil, false, preconditionErr
 			}
 			// If not found and force allow create, create a new one
 			obj, err := objInfo.UpdatedObject(ctx, nil)
@@ -518,27 +563,23 @@ func (r *REST) Update(ctx context.Context, name string, objInfo rest.UpdatedObje
 				klog.Errorf("Failed to create new Application: %v", err)
 				return nil, false, err
 			}
-			return createdObj, true, nil
+			*created = true
+			return createdObj, false, nil
 		}
 		klog.Errorf("Failed to get existing Application %s: %v", name, err)
 		return nil, false, err
 	}
 
-	previousFinalizers := slices.Clone(oldObj.(*appsv1alpha1.Application).Finalizers)
+	if err := r.checkUpdatePreconditions(name, preconditions, oldObj); err != nil {
+		return nil, false, err
+	}
+	previousValues := oldObj.Spec.DeepCopy()
+	previousFinalizers := slices.Clone(oldObj.Finalizers)
 
-	// Update the Application object
-	newObj, err := objInfo.UpdatedObject(ctx, oldObj)
+	newObj, err := objInfo.UpdatedObject(ctx, oldObj.DeepCopy())
 	if err != nil {
 		klog.Errorf("Failed to get updated object: %v", err)
 		return nil, false, err
-	}
-
-	// Validate the update if a validation function is provided
-	if updateValidation != nil {
-		if err := updateValidation(ctx, newObj, oldObj); err != nil {
-			klog.Errorf("Update validation failed for Application %s: %v", name, err)
-			return nil, false, err
-		}
 	}
 
 	// Assert the new object is of type Application
@@ -548,13 +589,52 @@ func (r *REST) Update(ctx context.Context, name string, objInfo rest.UpdatedObje
 		return nil, false, fmt.Errorf("expected *appsv1alpha1.Application object, got %T", newObj)
 	}
 
+	app = app.DeepCopy()
+	// As in the generic registry, a resourceVersion that parses to zero is an
+	// unconditional update. Unlike it, a version newer than the release is
+	// accepted, because watch events can carry a WorkloadMonitor version; see
+	// checkResourceVersion.
+	if rv, err := strconv.ParseUint(app.ResourceVersion, 10, 64); app.ResourceVersion != "" && (err != nil || rv != 0) {
+		if err := r.checkResourceVersion(name, app.ResourceVersion, snapshot.ResourceVersion); err != nil {
+			return nil, false, err
+		}
+	}
+	// Application updates have historically allowed an omitted resourceVersion.
+	app.ResourceVersion = snapshot.ResourceVersion
+	if app.UID == "" {
+		app.UID = snapshot.UID
+	} else if app.UID != snapshot.UID {
+		return nil, false, apierrors.NewInvalid(r.gvk.GroupKind(), name, field.ErrorList{field.Invalid(field.NewPath("metadata", "uid"), app.UID, "field is immutable")})
+	}
+
 	// Note: name validation (DNS-1035 format + length) is intentionally skipped on
 	// Update because Kubernetes names are immutable. Validating here would block
 	// updates to pre-existing resources whose names don't conform to the new rules.
 
+	if err := r.validateWorkloadMemory(app, previousValues); err != nil {
+		return nil, false, err
+	}
+
 	// Validate that values don't contain reserved keys (starting with "_")
 	if err := validateNoInternalKeys(app.Spec); err != nil {
 		return nil, false, apierrors.NewBadRequest(err.Error())
+	}
+
+	// Admission must validate the same normalized values that will be stored.
+	emptied, err := r.normalizeSpecNulls(app)
+	if err != nil {
+		return nil, false, apierrors.NewBadRequest(fmt.Sprintf("failed to normalize spec: %v", err))
+	}
+	if len(emptied) > 0 {
+		warning.AddWarning(ctx, "", emptyFieldsWarning(emptied))
+	}
+
+	// Validate the update if a validation function is provided
+	if updateValidation != nil {
+		if err := updateValidation(ctx, app.DeepCopy(), oldObj.DeepCopy()); err != nil {
+			klog.Errorf("Update validation failed for Application %s: %v", name, err)
+			return nil, false, err
+		}
 	}
 
 	// Enforce hierarchical quota allocation on quota changes too: raising a
@@ -578,19 +658,21 @@ func (r *REST) Update(ctx context.Context, name string, objInfo rest.UpdatedObje
 		return nil, false, fmt.Errorf("conversion error: %v", err)
 	}
 
-	// Keep the conversion output pristine: the metadata assembly below reads the
-	// live object, so a conflict retry has to redo it from this copy rather than
-	// re-apply it on top of its own previous result.
-	converted := helmRelease.DeepCopy()
-
 	cur := &helmv2.HelmRelease{}
-	if err := r.c.Get(ctx, client.ObjectKey{Namespace: helmRelease.Namespace, Name: helmRelease.Name}, cur, &client.GetOptions{Raw: &metav1.GetOptions{}}); err != nil {
+	if err := r.w.Get(ctx, client.ObjectKeyFromObject(snapshot), cur, &client.GetOptions{Raw: &metav1.GetOptions{}}); err != nil {
 		return nil, false, registry.WrapPreservingStatus("failed to fetch current HelmRelease", err, r.gvr.GroupResource(), name)
 	}
-	if helmRelease.ResourceVersion == "" {
-		helmRelease.SetResourceVersion(cur.GetResourceVersion())
+	if cur.UID != snapshot.UID || cur.ResourceVersion != snapshot.ResourceVersion {
+		return nil, true, apierrors.NewConflict(r.gvr.GroupResource(), name, fmt.Errorf("the object changed during the update"))
+	}
+	// The memory check above compared against the read at the start of Update.
+	// Compare again against the live release, so a stale value below 1Mi cannot
+	// overwrite memory that another writer has fixed since.
+	if err := r.validateWorkloadMemory(app, cur.Spec.Values); err != nil {
+		return nil, false, err
 	}
 	r.applyLiveMetadata(helmRelease, cur, app, previousFinalizers)
+	keepAccountValuesFrom(helmRelease, cur)
 
 	// Suspension is not part of the Application, so the rebuilt object always
 	// says suspend=false, and sending it as is resumes a release that an
@@ -605,41 +687,8 @@ func (r *REST) Update(ctx context.Context, name string, objInfo rest.UpdatedObje
 
 	klog.V(6).Infof("Updating HelmRelease %s in namespace %s", helmRelease.Name, helmRelease.Namespace)
 
-	// Update the HelmRelease in Kubernetes.
-	//
-	// Flux's helm-controller (and other controllers) continuously write the
-	// HelmRelease's status, which shares the object's resourceVersion. When a
-	// caller updates an app CR while a prior reconcile is still in flight, the
-	// resourceVersion read above goes stale and the Update is rejected with a
-	// 409 Conflict. Apart from suspend, the HelmRelease spec is derived from the
-	// Application the caller just applied, so a stale-resourceVersion conflict
-	// is never a real spec conflict here: refresh the resourceVersion from the
-	// live object and retry. Suspend is refreshed with it, because the write
-	// that caused the conflict may be the one that suspended the release.
-	//
-	// The carried-over metadata is not derived from the Application, though, and
-	// the writer that caused the conflict is usually the controller that owns it
-	// — helm-controller re-adding finalizers.fluxcd.io is the case this whole
-	// carry-over exists for. Keeping the copy read before the conflict would put
-	// the stale metadata back and undo that write, so rebuild from the
-	// conversion output against the object just read.
-	err = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		updateErr := r.c.Update(ctx, helmRelease, registry.ClientUpdateOptions(options))
-		if apierrors.IsConflict(updateErr) {
-			cur := &helmv2.HelmRelease{}
-			if getErr := r.c.Get(ctx, client.ObjectKey{Namespace: helmRelease.Namespace, Name: helmRelease.Name}, cur, &client.GetOptions{Raw: &metav1.GetOptions{}}); getErr != nil {
-				return getErr
-			}
-			helmRelease = converted.DeepCopy()
-			r.applyLiveMetadata(helmRelease, cur, app, previousFinalizers)
-			helmRelease.SetResourceVersion(cur.GetResourceVersion())
-			helmRelease.Spec.Suspend = cur.Spec.Suspend
-		}
-		return updateErr
-	})
-	if err != nil {
-		klog.Errorf("Failed to update HelmRelease %s: %v", helmRelease.Name, err)
-		return nil, false, registry.WrapPreservingStatus("failed to update HelmRelease", err, r.gvr.GroupResource(), name)
+	if err := r.c.Update(ctx, helmRelease, registry.ClientUpdateOptions(options)); err != nil {
+		return nil, apierrors.IsConflict(err), registry.WrapPreservingStatus("failed to update HelmRelease", err, r.gvr.GroupResource(), name)
 	}
 
 	// Convert the updated HelmRelease back to Application
@@ -669,9 +718,20 @@ func (r *REST) Delete(ctx context.Context, name string, deleteValidation rest.Va
 	// Construct HelmRelease name with the configured prefix
 	helmReleaseName := r.releaseConfig.Prefix + name
 
+	// A resourceVersion precondition is judged against the live release, so
+	// read it uncached.
+	var callerRV *string
+	if options != nil && options.Preconditions != nil {
+		callerRV = options.Preconditions.ResourceVersion
+	}
+	reader := client.Reader(r.c)
+	if callerRV != nil {
+		reader = r.w
+	}
+
 	// Retrieve the HelmRelease before attempting to delete
 	helmRelease := &helmv2.HelmRelease{}
-	err = r.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: helmReleaseName}, helmRelease, &client.GetOptions{Raw: &metav1.GetOptions{}})
+	err = reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: helmReleaseName}, helmRelease, &client.GetOptions{Raw: &metav1.GetOptions{}})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			// If HelmRelease does not exist, return NotFound error for Application
@@ -688,6 +748,19 @@ func (r *REST) Delete(ctx context.Context, name string, deleteValidation rest.Va
 		klog.Errorf("HelmRelease %s does not match the required application labels", helmReleaseName)
 		// Return NotFound error for Application resource
 		return nil, false, apierrors.NewNotFound(r.gvr.GroupResource(), name)
+	}
+
+	if callerRV != nil {
+		if err := r.checkResourceVersion(name, *callerRV, helmRelease.ResourceVersion); err != nil {
+			return nil, false, err
+		}
+		options = options.DeepCopy()
+		liveRV := helmRelease.ResourceVersion
+		options.Preconditions.ResourceVersion = &liveRV
+	}
+
+	if err := r.refuseDeleteSuspended(ctx, name, helmRelease); err != nil {
+		return nil, false, err
 	}
 
 	// Run the genericapiserver-supplied admission chain (validating webhooks
@@ -718,6 +791,46 @@ func (r *REST) Delete(ctx context.Context, name string, deleteValidation rest.Va
 	klog.V(6).Infof("Successfully deleted HelmRelease %s", helmReleaseName)
 	return nil, true, nil
 }
+
+// checkResourceVersion applies a caller's resourceVersion precondition to the
+// live HelmRelease. Every resourceVersion is a revision of the same etcd. An
+// Application carries the version of the release its spec came from or, on a
+// WorkloadMonitor-triggered watch event, a monitor revision, which is newer
+// than that release only when the release was read at or after it. A value
+// newer than the live release therefore names the current spec, and only an
+// older one is a conflict.
+func (r *REST) checkResourceVersion(name, callerRV, liveRV string) error {
+	caller, err := strconv.ParseUint(callerRV, 10, 64)
+	if err != nil {
+		return apierrors.NewBadRequest(fmt.Sprintf("invalid resourceVersion %q: %v", callerRV, err))
+	}
+	live, err := strconv.ParseUint(liveRV, 10, 64)
+	if err != nil {
+		return fmt.Errorf("HelmRelease for %s has an invalid resourceVersion %q: %w", name, liveRV, err)
+	}
+	if caller < live {
+		return apierrors.NewConflict(r.gvr.GroupResource(), name, errors.New("the object has been modified; please apply your changes to the latest version and try again"))
+	}
+	return nil
+}
+
+// newerResourceVersion returns whichever of two numeric resourceVersions is
+// higher, preferring b when either does not parse.
+func newerResourceVersion(a, b string) string {
+	av, aErr := strconv.ParseUint(a, 10, 64)
+	bv, bErr := strconv.ParseUint(b, 10, 64)
+	if aErr != nil || bErr != nil || bv >= av {
+		return b
+	}
+	return a
+}
+
+// Watches bypass the API server's default one-minute request timeout.
+const (
+	liveReleaseReadAttempts   = 3
+	liveReleaseReadRetryDelay = 100 * time.Millisecond
+	liveReleaseReadTimeout    = time.Minute
+)
 
 // Watch sets up a watch on HelmReleases, filters them based on application labels, and converts events to Applications
 func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptions) (watch.Interface, error) {
@@ -858,6 +971,17 @@ func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptio
 		if wmWatcherForCleanup != nil {
 			defer wmWatcherForCleanup.Stop()
 		}
+		// Live reads use a context that Stop cancels, so a stopped watch
+		// never waits on the API server.
+		readCtx, cancelReads := context.WithCancel(ctx)
+		defer cancelReads()
+		go func() {
+			select {
+			case <-customW.stopChan:
+				cancelReads()
+			case <-readCtx.Done():
+			}
+		}()
 
 		// Buffer of WorkloadMonitor events that arrived before the initial
 		// snapshot finished. The watch-list contract requires the stream to
@@ -867,7 +991,12 @@ func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptio
 		// workload whose status flips during the snapshot window (after the
 		// Application ADDED but before the bookmark) and then stops changing
 		// would leave the client with a stale WorkloadsReady forever.
-		var pendingWMEvents []watch.Event
+		type monitorEvent struct {
+			event     watch.Event
+			monitorRV string
+			releaseRV string
+		}
+		var pendingWMEvents []monitorEvent
 
 		// Get the starting resourceVersion from options
 		// If client provides resourceVersion (e.g., from a previous List), we should skip
@@ -891,9 +1020,38 @@ func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptio
 			}
 		}
 
+		// lastSent holds, per Application, the resourceVersion of the last
+		// event this watch sent.
+		lastSent := map[client.ObjectKey]string{}
+		remember := func(app *appsv1alpha1.Application, eventType watch.EventType) {
+			key := client.ObjectKey{Namespace: app.Namespace, Name: app.Name}
+			if eventType == watch.Deleted {
+				delete(lastSent, key)
+				return
+			}
+			lastSent[key] = app.ResourceVersion
+		}
+
+		// sendMonitorEvent falls back to the monitor's own resourceVersion
+		// when the event might repeat the one the client already holds, which
+		// a shared informer hides from its handlers. Without an entry for the
+		// object, a client resuming this watch may hold any release version,
+		// so the release's own version counts as held. The object the client
+		// caches from a fallback event gets a conflict on a precondition-checked
+		// delete until its next event.
+		sendMonitorEvent := func(me monitorEvent) bool {
+			app := me.event.Object.(*appsv1alpha1.Application)
+			last, known := lastSent[client.ObjectKey{Namespace: app.Namespace, Name: app.Name}]
+			if (known && app.ResourceVersion == last) || (!known && app.ResourceVersion == me.releaseRV) {
+				app.SetResourceVersion(me.monitorRV)
+			}
+			remember(app, me.event.Type)
+			return send(me.event)
+		}
+
 		drainPendingWMEvents := func() bool {
 			for _, ev := range pendingWMEvents {
-				if !send(ev) {
+				if !sendMonitorEvent(ev) {
 					return false
 				}
 			}
@@ -1008,6 +1166,7 @@ func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptio
 				// When startingRV == 0, always send ADDED events (client wants full state)
 
 				// Send event to custom watcher
+				remember(&app, event.Type)
 				if !send(watch.Event{Type: event.Type, Object: &app}) {
 					return
 				}
@@ -1066,10 +1225,39 @@ func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptio
 				} else if !fieldFilter.MatchesNamespace(hrNS) {
 					continue
 				}
+				// The event's resourceVersion may be the monitor's, which a
+				// Delete precondition accepts as current while the release has
+				// not moved past it. A cached release older than the monitor
+				// revision could pair a stale spec with that version, so only
+				// then is the release read live.
+				hrKey := client.ObjectKey{Namespace: hrNS, Name: hrName}
 				hr := &helmv2.HelmRelease{}
-				if err := r.c.Get(ctx, client.ObjectKey{Namespace: hrNS, Name: hrName}, hr); err != nil {
-					klog.V(4).Infof("Cannot find HelmRelease %s/%s for WorkloadMonitor event: %v", hrNS, hrName, err)
-					continue
+				if err := r.c.Get(ctx, hrKey, hr); err != nil || newerResourceVersion(wm.GetResourceVersion(), hr.GetResourceVersion()) != hr.GetResourceVersion() {
+					hr = &helmv2.HelmRelease{}
+					// Nothing replays a monitor event this watch drops, so a
+					// transient failure of the live read is retried briefly.
+					// A missing release is final.
+					liveCtx, cancelLiveRead := context.WithTimeout(readCtx, liveReleaseReadTimeout)
+					liveErr := r.w.Get(liveCtx, hrKey, hr)
+					for attempt := 1; liveErr != nil && !apierrors.IsNotFound(liveErr) && attempt < liveReleaseReadAttempts; attempt++ {
+						select {
+						case <-liveCtx.Done():
+						case <-time.After(liveReleaseReadRetryDelay):
+						}
+						if liveCtx.Err() != nil {
+							break
+						}
+						liveErr = r.w.Get(liveCtx, hrKey, hr)
+					}
+					readEnded := liveCtx.Err() != nil
+					cancelLiveRead()
+					if readEnded {
+						return
+					}
+					if liveErr != nil {
+						klog.V(4).Infof("Cannot find HelmRelease %s/%s for WorkloadMonitor event: %v", hrNS, hrName, liveErr)
+						continue
+					}
 				}
 				// Pass the fresh WorkloadMonitor so conversion uses the latest
 				// operational status even if the cache (r.c) has not yet
@@ -1090,10 +1278,8 @@ func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptio
 						continue
 					}
 				}
-				// Use the WorkloadMonitor's ResourceVersion for the emitted event
-				// so clients see a monotonically increasing RV and don't skip this update.
-				app.SetResourceVersion(wm.GetResourceVersion())
-				outEvent := watch.Event{Type: watch.Modified, Object: &app}
+				app.SetResourceVersion(newerResourceVersion(wm.GetResourceVersion(), hr.GetResourceVersion()))
+				outEvent := monitorEvent{event: watch.Event{Type: watch.Modified, Object: &app}, monitorRV: wm.GetResourceVersion(), releaseRV: hr.GetResourceVersion()}
 				// Buffer WM-triggered events that arrive before the
 				// initial-events-end bookmark. They will be replayed in order
 				// immediately after the bookmark is emitted.
@@ -1102,7 +1288,7 @@ func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptio
 					continue
 				}
 				bookmarker.Observe(wm.GetResourceVersion())
-				if !send(outEvent) {
+				if !sendMonitorEvent(outEvent) {
 					return
 				}
 
@@ -1550,13 +1736,23 @@ func (r *REST) convertHelmReleaseToApplication(ctx context.Context, hr *helmv2.H
 		},
 		Spec: filteredSpec,
 		Status: appsv1alpha1.ApplicationStatus{
-			Version: hr.Status.LastAttemptedRevision,
+			Version:                    hr.Status.LastAttemptedRevision,
+			InstallFailures:            hr.Status.InstallFailures,
+			UpgradeFailures:            hr.Status.UpgradeFailures,
+			LastAttemptedReleaseAction: string(hr.Status.LastAttemptedReleaseAction),
 		},
 	}
 
 	var conditions []metav1.Condition
 	for _, hrCondition := range hr.GetConditions() {
-		if hrCondition.Type == "Ready" || hrCondition.Type == "Released" {
+		// The Application carries no generation, so a client cannot tell a Stalled
+		// left over from the previous spec from one about the current spec. Compare
+		// the condition's own ObservedGeneration, not Status.ObservedGeneration: the
+		// question is which spec this condition describes.
+		if hrCondition.Type == "Stalled" && hrCondition.ObservedGeneration < hr.Generation {
+			continue
+		}
+		if hrCondition.Type == "Ready" || hrCondition.Type == "Released" || hrCondition.Type == "Stalled" {
 			conditions = append(conditions, metav1.Condition{
 				LastTransitionTime: hrCondition.LastTransitionTime,
 				Reason:             hrCondition.Reason,
@@ -1766,8 +1962,9 @@ func latestMonitorTime(m *cozyv1alpha1.WorkloadMonitor) metav1.Time {
 // from Spec.Interval — the previous coupling caused failed installs to
 // retry only every 5m, exceeding E2E budgets.
 func (r *REST) convertApplicationToHelmRelease(app *appsv1alpha1.Application) (*helmv2.HelmRelease, error) {
-	// Per-Application annotation overrides win over the global defaults
-	// (HelmReleaseInstallTimeout / HelmReleaseUpgradeTimeout):
+	// Kind-wide annotation overrides from this kind's ApplicationDefinition
+	// win over the global defaults (HelmReleaseInstallTimeout /
+	// HelmReleaseUpgradeTimeout):
 	//   - HelmInstallTimeout (release.cozystack.io/helm-install-timeout)
 	//     sets both Install.Timeout and Upgrade.Timeout;
 	//   - HelmUpgradeTimeout (release.cozystack.io/helm-upgrade-timeout)
@@ -2140,7 +2337,7 @@ const kubernetesKind = "Kubernetes"
 // upgraded cluster keeps them in its values until re-edited, and the adoption
 // migration deliberately leaves them in place rather than rewriting parent
 // values mid-upgrade -- but they no longer render anything on the Kubernetes CR.
-var removedKubernetesFields = []string{"nodeGroups", "nodeHealthCheck", "maxNodeProvisionTime"}
+var removedKubernetesFields = []string{"nodeGroups", "nodeHealthCheck", "maxNodeProvisionTime", "talos"}
 
 // warnRemovedKubernetesFields emits a client-facing admission warning for each
 // Phase 2-removed field still present in a Kubernetes CR's values, so an
@@ -2163,28 +2360,40 @@ func (r *REST) warnRemovedKubernetesFields(ctx context.Context, app *appsv1alpha
 	}
 }
 
-// removedUserPasswordKinds are the Application kinds whose per-user `password`
-// field was removed from the chart render -- passwords are chart-generated into
-// the <release>-credentials Secret. Like the Kubernetes fields above the key is
-// still accepted and stored (the user object's schema keeps additionalProperties
-// open, and the render preserves an existing password through lookup), so a value
-// left from before the upgrade stays the LIVE credential and there is no longer a
-// values knob to change it. Warn so an operator editing it is told it has no
-// effect instead of getting a silent 200.
-var removedUserPasswordKinds = map[string]bool{
-	postgresKind: true,
-	mariadbKind:  true,
+// removedUserPasswordKinds maps each Application kind whose per-user `password`
+// field was removed from the chart render to the warning that field draws. Like
+// the Kubernetes fields above the key is still accepted and stored (the user
+// object's schema keeps additionalProperties open), and a value left from before
+// the upgrade can still be the LIVE credential, with no values knob left to
+// change it. Warn so an operator editing it is told it has no effect instead of
+// getting a silent 200, and where the password comes from now.
+var removedUserPasswordKinds = map[string]string{
+	postgresKind:   mintedPasswordWarning,
+	mariadbKind:    mintedPasswordWarning,
+	clickhouseKind: mintedPasswordWarning,
+	mongodbKind:    mintedPasswordWarning,
+	rabbitmqKind:   mintedPasswordWarning,
 }
 
+// mintedPasswordWarning is the warning of a kind whose user passwords the
+// credentials API issues: the tenant cannot read <release>-credentials, so the
+// warning names the operation that sets a password instead.
+const mintedPasswordWarning = "spec.users[%q].password is ignored: passwords are issued through the credentials API and cannot be set from values. Mint a new password on the user's Credential (credentials.core.cozystack.io, mint subresource); editing this field has no effect."
+
 const (
-	postgresKind = "Postgres"
-	mariadbKind  = "MariaDB"
+	clickhouseKind = "ClickHouse"
+	mongodbKind    = "MongoDB"
+	rabbitmqKind   = "RabbitMQ"
+	postgresKind   = "Postgres"
+	mariadbKind    = "MariaDB"
 )
 
 // warnRemovedUserPasswords emits a client-facing admission warning for every
-// spec.users[<name>].password still present on a Postgres or MariaDB resource.
+// spec.users[<name>].password still present on a kind removedUserPasswordKinds
+// lists.
 func (r *REST) warnRemovedUserPasswords(ctx context.Context, app *appsv1alpha1.Application) {
-	if !removedUserPasswordKinds[r.kindName] || app == nil || app.Spec == nil || len(app.Spec.Raw) == 0 {
+	message, removed := removedUserPasswordKinds[r.kindName]
+	if !removed || app == nil || app.Spec == nil || len(app.Spec.Raw) == 0 {
 		return
 	}
 	// Decode the users map leniently, then each user on its own, so one malformed
@@ -2217,8 +2426,7 @@ func (r *REST) warnRemovedUserPasswords(ctx context.Context, app *appsv1alpha1.A
 			continue
 		}
 		if _, present := u["password"]; present {
-			warning.AddWarning(ctx, "", fmt.Sprintf(
-				"spec.users[%q].password is ignored: passwords are auto-generated into the <release>-credentials Secret and cannot be set from values. Read the current password from that Secret; editing this field has no effect.", user))
+			warning.AddWarning(ctx, "", fmt.Sprintf(message, user))
 		}
 	}
 	// MariaDB force-generates root's password (root is chart-managed), silently

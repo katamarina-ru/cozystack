@@ -8,6 +8,12 @@
 {{- end -}}
 {{- $disabled := default (list) $root.Values.bundles.disabledPackages -}}
 {{- if not (has $name $disabled) -}}
+{{- if eq $name "cozystack.networking" -}}
+{{- include "cozystack.platform.networking.variantGuard" (list $root $variant) -}}
+{{- end }}
+{{- if eq $name "cozystack.linstor" -}}
+{{- include "cozystack.platform.storage.backendGuard" $root -}}
+{{- end }}
 ---
 apiVersion: cozystack.io/v1alpha1
 kind: Package
@@ -23,6 +29,54 @@ spec:
 {{- end }}
 {{- end }}
 {{ end }}
+
+{{/*
+Refuses to change the variant of a live cozystack.networking Package. The
+operator deletes every HelmRelease of a Package that its new variant does not
+install, so isp-full -> isp-hosted removes cilium and kubeovn and leaves the
+cluster without a CNI. The acknowledgement names the target variant rather than
+being a boolean, so a value left set after one switch does not cover the next.
+Inert where lookup returns nothing: helm template, client-side dry-run, first
+install.
+Call as (list $ <variant about to be rendered>).
+*/}}
+{{- define "cozystack.platform.networking.variantGuard" -}}
+{{- $root := index . 0 -}}
+{{- $variant := index . 1 -}}
+{{- $live := lookup "cozystack.io/v1alpha1" "Package" "" "cozystack.networking" -}}
+{{- if $live -}}
+{{- $liveVariant := default "default" (dig "spec" "variant" "" $live) -}}
+{{- $ack := dig "acknowledgeVariantChange" "" ($root.Values.networking | default dict) | toString -}}
+{{- if and (ne $liveVariant $variant) (ne $ack $variant) -}}
+{{- fail (printf "the live cozystack.networking Package runs variant %q and this render would switch it to %q (bundles.system.variant: %s). The operator then deletes any HelmRelease of that Package the new variant does not install (none if it installs everything the current one does): isp-full to isp-hosted removes Cilium and Kube-OVN and leaves every pod without networking, isp-full to isp-slim removes Kube-OVN. Either restore the previous spec.variant of the cozystack.cozystack-platform Package, or, once the cluster has another CNI or no longer needs the removed one, set networking.acknowledgeVariantChange: %q in its spec.components.platform.values to confirm this exact switch. If the live variant was set by hand and has to stay, add cozystack.networking to bundles.disabledPackages: acknowledging lets this render replace it." $liveVariant $variant $root.Values.bundles.system.variant $variant) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Refuses to change the storage backend of a live cozystack.linstor Package.
+The two backends keep their state in different places, so a switch leaves
+linstor-csi talking to a control plane that knows none of the existing
+volumes, and blockstor-satellite's startup cleanup downs the DRBD resources it
+does not consider healthy, whoever owns them. A live Package without a backend
+value runs linstor, the chart default. As with the networking guard, the
+acknowledgement names the target, and the guard is inert where lookup returns
+nothing: helm template, client-side dry-run, first install.
+*/}}
+{{- define "cozystack.platform.storage.backendGuard" -}}
+{{- $live := lookup "cozystack.io/v1alpha1" "Package" "" "cozystack.linstor" -}}
+{{- if $live -}}
+{{- $liveBackend := dig "spec" "components" "linstor" "values" "backend" "linstor" $live | toString -}}
+{{- $backend := include "cozystack.platform.storage.backend" . -}}
+{{- $ack := "" -}}
+{{- if kindIs "map" .Values.storage -}}
+{{- $ack = dig "acknowledgeBackendChange" "" .Values.storage | toString -}}
+{{- end -}}
+{{- if and (ne $liveBackend $backend) (ne $ack $backend) -}}
+{{- fail (printf "the live cozystack.linstor Package runs the %q storage backend and this render would switch it to %q. The volumes this cluster already has are known only to the current backend: after the switch the CSI driver cannot attach, resize, snapshot or delete them. Restore storage.backend: %q, or set storage.acknowledgeBackendChange: %q to confirm this exact switch. On a cluster that holds no volumes that is enough. A cluster with LINSTOR volumes moves to blockstor only together with storage.blockstorMigration: hold, in the order packages/system/linstor/README.md gives." $liveBackend $backend $liveBackend $backend) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
 
 {{- define "cozystack.platform.package.default" -}}
 {{- $name := index . 0 -}}
@@ -160,6 +214,31 @@ false
 {{- end }}
 
 {{/*
+Values of the cozystack.multus Package. Call as (list $ <stageCniPlugins default>);
+emits YAML. networking.multus.resources is passed only when set, so an unset key
+leaves the multus chart default in charge.
+*/}}
+{{- define "cozystack.platform.multus.values" -}}
+{{- $root := index . 0 -}}
+{{- $values := dict "stageCniPlugins" (eq (include "cozystack.platform.stageCniPlugins" .) "true") -}}
+{{- $multus := index ($root.Values.networking | default dict) "multus" -}}
+{{- if kindIs "invalid" $multus -}}
+{{- $multus = dict -}}
+{{- end -}}
+{{- if not (kindIs "map" $multus) -}}
+{{- fail (printf "networking.multus: expected a map, got %s" (kindOf $multus)) -}}
+{{- end -}}
+{{- $resources := index $multus "resources" -}}
+{{- if not (kindIs "invalid" $resources) -}}
+{{- if not (kindIs "map" $resources) -}}
+{{- fail (printf "networking.multus.resources: expected a map, got %s" (kindOf $resources)) -}}
+{{- end -}}
+{{- $_ := set $values "resources" $resources -}}
+{{- end -}}
+{{- toYaml $values -}}
+{{- end }}
+
+{{/*
 Common system packages shared between the isp-full, isp-full-generic, isp-slim and
 isp-slim-generic bundles.
 Does NOT include the packages each variant emits itself: networking (variant
@@ -168,19 +247,311 @@ cozystack-scheduler (emitted with its own variant in both branches)
 */}}
 {{- define "cozystack.platform.system.common-packages" -}}
 {{- $root := . -}}
-{{- if not (include "cozystack.platform.slim" $root) -}}
+{{- $networkingVariant := $root.Values.bundles.system.networkingVariant | default "kubeovn-cilium" -}}
+{{- /* The cozyplane variant runs no kube-ovn, so its control plane is orphaned
+       there (and the fail-closed kube-ovn admission webhook would block
+       resource creation once cert-manager lands). Multus is coupled the same
+       way; it is emitted per-bundle in system.yaml and gated there. */ -}}
+{{- if and (not (include "cozystack.platform.slim" $root)) (ne $networkingVariant "cozyplane") -}}
 {{include "cozystack.platform.package.default" (list "cozystack.kubeovn-webhook" $root) }}
 {{include "cozystack.platform.package.default" (list "cozystack.kubeovn-plunger" $root) }}
 {{- end }}
 {{include "cozystack.platform.package.full.default" (list "cozystack.cozy-proxy" $root) }}
-{{include "cozystack.platform.package.full.default" (list "cozystack.metallb" $root) }}
+{{- $metallb := include "cozystack.platform.package.full.default" (list "cozystack.metallb" $root) }}
+{{ $metallb }}
+{{- /* Gated on its dependencies' own includes rendering a Package, so it
+       follows their emission rules rather than restating them. The core is
+       rendered here only for that test; bundles/system.yaml emits it. */ -}}
+{{- $addressController := include "cozystack.platform.package.optional.default" (list "cozystack.address-controller" $root) }}
+{{- if and (trim $metallb) (trim $addressController) }}
+{{include "cozystack.platform.package.optional.default" (list "cozystack.metallb-iad" $root) }}
+{{- end }}
 {{include "cozystack.platform.package.default" (list "cozystack.reloader" $root) }}
+{{- /* linstor-scheduler and linstor-gui, the LINSTOR API consumers outside
+       the linstor package, are told only the backend. Under blockstor each
+       reads where the API is, and with which client certificate, from the
+       LinstorCluster the linstor package renders, the object that points
+       linstor-csi there too, so the names of blockstor's Service and Secret
+       stay in that package alone. Under linstor they get nothing and keep
+       their own defaults, linstor-controller and linstor-client-tls, and so
+       they do while a blockstorMigration is in progress (see
+       blockstorServesApi). The backend is passed rather than left to the
+       lookup alone so that a switch changes their values and Helm renders
+       them again. */ -}}
+{{- if include "cozystack.platform.storage.blockstorServesApi" $root }}
+{{- $schedulerComponents := dict "linstor-scheduler" (dict "values" (dict "linstor-scheduler" (dict "linstor" (dict "backend" "blockstor")))) -}}
+{{include "cozystack.platform.package" (list "cozystack.linstor-scheduler" "default" $root $schedulerComponents) }}
+{{- else }}
 {{include "cozystack.platform.package.default" (list "cozystack.linstor-scheduler" $root) }}
+{{- end }}
 {{include "cozystack.platform.package.default" (list "cozystack.snapshot-controller" $root) }}
 {{- /* securitygroup-controller maintains membership labels for CiliumNetworkPolicy-backed
        SecurityGroups, so it only makes sense where Cilium runs. Keeping it here with the
        other data-plane packages (rather than in the variant-agnostic body of system.yaml)
        keeps it out of the isp-hosted (networking=noop) variant, which never calls
-       common-packages and has no cilium.io CRD for the controller to watch. */ -}}
+       common-packages and has no cilium.io CRD for the controller to watch.
+       On cozyplane the sdn.cozystack.io group is cozyplane's: its SecurityGroup is a
+       different, first-class kind, and the CiliumNetworkPolicy projection would be a
+       second implementation of the group writing unenforced policy. */ -}}
+{{- if ne $networkingVariant "cozyplane" }}
 {{include "cozystack.platform.package.default" (list "cozystack.securitygroup-controller" $root) }}
+{{- end }}
+{{- end }}
+
+{{- /*
+The migration step for the linstor package, empty when none is in progress.
+Checked here as well as in the linstor chart, so a typo fails the platform
+render instead of leaving the cozystack.linstor HelmRelease failing.
+*/ -}}
+{{- define "cozystack.platform.storage.blockstorMigration" -}}
+{{- $migration := "" -}}
+{{- if and (kindIs "map" .Values.storage) (hasKey .Values.storage "blockstorMigration") -}}
+{{- $migration = .Values.storage.blockstorMigration -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $migration) (has $migration (list "" "hold" "adopt"))) -}}
+{{- fail (printf "storage.blockstorMigration must be \"\", \"hold\" or \"adopt\", got %#v" $migration) -}}
+{{- end -}}
+{{- if and $migration (ne (include "cozystack.platform.storage.backend" .) "blockstor") -}}
+{{- fail (printf "storage.blockstorMigration %q is only valid with storage.backend: blockstor; remove it together with switching the backend back" $migration) -}}
+{{- end -}}
+{{- $migration -}}
+{{- end -}}
+
+{{- /*
+Resolve the storage backend for the linstor package.
+
+Defaults to `linstor`, which is what every existing cluster runs, and only
+when the key is absent. `blockstor` is experimental and must be asked for
+explicitly. Any value present but not one of the two strings fails the render,
+empty ones included: `default` would map "", false or 0 to linstor, and on a
+blockstor cluster that switches the control plane back. A null is the one
+spelling the template cannot see, because Helm removes a key set to null
+before rendering, so it reads as absent.
+*/ -}}
+{{- define "cozystack.platform.storage.backend" -}}
+{{- $backend := "linstor" -}}
+{{- if hasKey .Values "storage" -}}
+{{- if not (kindIs "map" .Values.storage) -}}
+{{- fail (printf "storage must be a map with a backend key, got %v" .Values.storage) -}}
+{{- end -}}
+{{- if hasKey .Values.storage "backend" -}}
+{{- $backend = .Values.storage.backend -}}
+{{- end -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $backend) (has $backend (list "linstor" "blockstor"))) -}}
+{{- fail (printf "storage.backend must be \"linstor\" or \"blockstor\", got %#v" $backend) -}}
+{{- end -}}
+{{- $backend -}}
+{{- end -}}
+
+{{- /*
+Whether the LINSTOR API consumers outside the linstor package are told the
+blockstor backend, and so follow the LinstorCluster to blockstor-apiserver:
+backend blockstor once blockstorMigration is cleared, the same step in which
+piraeus-operator repoints linstor-csi there. Until then LINSTOR's state is the
+one CSI acts on, while blockstor-apiserver serves nothing (hold, before the
+converted manifests are in) or Resources it has not adopted yet, with no
+volume state. linstor-scheduler reads a replica's disk state from the first
+volume of every Resource of a pod's volume, and on a Resource without volumes
+it panics rather than answering. Left on the stopped linstor-controller, it
+fails a scheduling attempt instead, the pod stays Pending and is retried, and
+nothing is placed on what blockstor half knows.
+*/ -}}
+{{- define "cozystack.platform.storage.blockstorServesApi" -}}
+{{- if and (eq (include "cozystack.platform.storage.backend" .) "blockstor") (not (include "cozystack.platform.storage.blockstorMigration" .)) }}true{{ end -}}
+{{- end -}}
+
+{{/*
+The block Cilium takes its own addresses from on the kube-ovn variants, the
+last /21 of the pod CIDR, which kube-ovn is told to exclude. Called with the
+pod CIDR, "cozystack.platform.ciliumPool" emits the block as a CIDR for the
+Cilium operator and "cozystack.platform.ciliumPoolRange" as a first..last range
+for kube-ovn excludeIps.
+
+The block has to sit inside the pod CIDR rather than next to it. Envoy reaches
+Gateway API backends from the node's Ingress IP, and kube-ovn masquerades
+host-originated traffic only when its source lies in one of its subnets.
+Outside them the backend's reply is routed to the backend's own node and lost.
+The end of the range is the part kube-ovn reaches last, since it hands out
+free addresses in ascending order and reuses released ones only once the rest
+are gone. A /21 cut into /29s serves 256 nodes, the most a /16 cluster CIDR
+sliced into /24s ever allowed.
+*/}}
+{{- define "cozystack.platform.ciliumPoolBounds" -}}
+{{- $cidr := toString . -}}
+{{- if not (regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$" $cidr) -}}
+{{- fail (printf "networking.podCIDR %q is not an IPv4 CIDR" $cidr) -}}
+{{- end -}}
+{{- $parts := splitList "/" $cidr -}}
+{{- $prefix := atoi (last $parts) -}}
+{{- if gt $prefix 20 -}}
+{{- fail (printf "networking.podCIDR %s is too small. The kube-ovn variants reserve its last /21 for Cilium, so it needs a prefix of /20 or shorter" $cidr) -}}
+{{- end -}}
+{{- $address := 0 -}}
+{{- range splitList "." (first $parts) -}}
+{{- $address = add (mul $address 256) (atoi .) -}}
+{{- end -}}
+{{- $size := 1 -}}
+{{- range until (sub 32 $prefix | int) -}}
+{{- $size = mul $size 2 -}}
+{{- end -}}
+{{- $first := add (sub $address (mod $address $size)) (sub $size 2048) -}}
+{{- printf "%s %s" (include "cozystack.platform.ipv4" $first) (include "cozystack.platform.ipv4" (add $first 2047)) -}}
+{{- end }}
+
+{{- define "cozystack.platform.ipv4" -}}
+{{- printf "%d.%d.%d.%d" (div . 16777216) (mod (div . 65536) 256) (mod (div . 256) 256) (mod . 256) -}}
+{{- end }}
+
+{{- define "cozystack.platform.ciliumPool" -}}
+{{- printf "%s/21" (first (splitList " " (include "cozystack.platform.ciliumPoolBounds" .))) -}}
+{{- end }}
+
+{{- define "cozystack.platform.ciliumPoolRange" -}}
+{{- join ".." (splitList " " (include "cozystack.platform.ciliumPoolBounds" .)) -}}
+{{- end }}
+
+{{- /*
+  Refuse to move cozystack-packages while Strimzi still serves v1beta2 and any
+  Kafka lacks KRaft evidence. Strimzi 1.2 runs no ZooKeeper, and helm-controller
+  replaces the kafka-operator CRDs before Helm runs that chart's pre-upgrade
+  hooks, so this render is the last point before the new operator arrives on a
+  variant without the migration hook. Once only v1 is served the guard is off:
+  a NotReady tenant Kafka must not block every platform reconcile.
+  Without the migration hook, also refuse while any Strimzi CRD still stores a
+  version other than v1: the API server rejects the v1-only CRDs then, and
+  the new kafka chart rejects the Kafka 3.x values migration 61 rewrites.
+  With the hook, migration 61 narrows the stored versions inside this same
+  upgrade, after this render, so the check would block its own fix.
+
+  The evidence matches migration 61: no ZooKeeper section, a metadata version,
+  and either the KRaft state, which Strimzi never leaves, or, once the v1
+  conversion has deleted that state, Ready=True or the annotation migration 61
+  records on every Kafka it accepts. Without the state Ready is required
+  because Strimzi keeps the previous metadata version on a failed reconcile.
+*/ -}}
+{{- define "cozystack.platform.kafkaKRaftGuard" -}}
+{{- if not .Values.migrations.enabled -}}
+{{- /* STRIMZI_CRDS of migration 61. */ -}}
+{{- range $name := list "kafkas.kafka.strimzi.io" "kafkanodepools.kafka.strimzi.io" "kafkaconnects.kafka.strimzi.io" "kafkaconnectors.kafka.strimzi.io" "kafkabridges.kafka.strimzi.io" "kafkamirrormaker2s.kafka.strimzi.io" "kafkarebalances.kafka.strimzi.io" "kafkatopics.kafka.strimzi.io" "kafkausers.kafka.strimzi.io" "strimzipodsets.core.strimzi.io" -}}
+{{- range (dig "status" "storedVersions" list (lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" $name)) -}}
+{{- if ne (printf "%v" .) "v1" -}}
+{{- fail (printf "Strimzi still stores %v for %s, and the Strimzi 1.2 CRDs drop it. This platform variant runs no migration hook: run /migrations/61 from this release's platform-migrations image with cluster-admin credentials before upgrading." . $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "kafkas.kafka.strimzi.io" -}}
+{{- if $crd -}}
+{{- $served := list -}}
+{{- range (dig "spec" "versions" list $crd) -}}
+{{- if and (kindIs "map" .) .served -}}
+{{- $served = append $served .name -}}
+{{- end -}}
+{{- end -}}
+{{- if has "v1beta2" $served -}}
+{{- $kafkas := lookup "kafka.strimzi.io/v1beta2" "Kafka" "" "" -}}
+{{- if not (and (kindIs "map" $kafkas) (kindIs "slice" (get $kafkas "items"))) -}}
+{{- fail "Cannot read the Strimzi Kafka list; refusing to upgrade the platform without checking every Kafka for KRaft" -}}
+{{- end -}}
+{{- $unproven := list -}}
+{{- range (get $kafkas "items") -}}
+{{- $meta := dig "metadata" dict . -}}
+{{- $id := printf "%v/%v" (get $meta "namespace") (get $meta "name") -}}
+{{- $release := dig "annotations" "meta.helm.sh/release-name" "" $meta -}}
+{{- if $release -}}
+{{- $id = printf "%s (Helm release: %v/%v)" $id (get $meta "namespace") $release -}}
+{{- end -}}
+{{- $status := get . "status" -}}
+{{- $reason := "" -}}
+{{- if dig "spec" "zookeeper" nil . -}}
+{{- $reason = "ZooKeeper section in spec" -}}
+{{- else if not (kindIs "map" $status) -}}
+{{- $reason = "no status" -}}
+{{- else -}}
+{{- $state := get $status "kafkaMetadataState" -}}
+{{- $hasState := and (hasKey $status "kafkaMetadataState") (not (kindIs "invalid" $state)) -}}
+{{- $version := get $status "kafkaMetadataVersion" -}}
+{{- if and $hasState (not (and (kindIs "string" $state) (eq $state "KRaft"))) -}}
+{{- $reason = printf "metadata state %v" $state -}}
+{{- else if not (and (kindIs "string" $version) (ne $version "")) -}}
+{{- $reason = "no kafkaMetadataVersion" -}}
+{{- else if not $hasState -}}
+{{- $ready := false -}}
+{{- $conditions := get $status "conditions" -}}
+{{- range (kindIs "slice" $conditions | ternary $conditions list) -}}
+{{- if and (kindIs "map" .) (eq (printf "%v" .type) "Ready") (eq (printf "%v" .status) "True") -}}
+{{- $ready = true -}}
+{{- end -}}
+{{- end -}}
+{{- $verified := dig "annotations" "cozystack.io/kraft-verified" "" $meta -}}
+{{- if not (or $ready (and (kindIs "string" $verified) (ne $verified ""))) -}}
+{{- $reason = "not Ready" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $reason -}}
+{{- $unproven = append $unproven (printf "%s: %s" $id $reason) -}}
+{{- end -}}
+{{- end -}}
+{{- if $unproven -}}
+{{- fail (printf "KRaft is not confirmed for these Kafka clusters: %s. Strimzi 1.x cannot run ZooKeeper or an unfinished migration. Upgrade through Cozystack v1.7 and let each Kafka finish its KRaft migration and report Ready. A Kafka created after migration 61 stopped the Strimzi operators has no status until the upgrade finishes: delete that application and create it again afterwards. On platform variants without the migration hook, run /migrations/61 from this release's platform-migrations image before upgrading." (join "; " $unproven)) -}}
+{{- end -}}
+{{- /*
+  Kafka 4.2/4.3 reject these topic configs that Kafka 3.x accepted, and the
+  new kafka chart refuses to render them, which would leave that application
+  on its pre-upgrade spec; a broker whose log holds a segment.bytes below the
+  floor does not start. The same limits are in
+  packages/apps/kafka/templates/topics.yaml,
+  packages/core/platform/images/migrations/migrations/61 and
+  packages/system/backupstrategy-controller/files/kafka-backup.sh.
+  Application values live in the HelmRelease, so this does not depend on the
+  aggregated apps API being available.
+*/ -}}
+{{- $segmentBytesMin := 1048576 -}}
+{{- $releases := lookup "helm.toolkit.fluxcd.io/v2" "HelmRelease" "" "" -}}
+{{- $removed := list -}}
+{{- range (and (kindIs "map" $releases) (kindIs "slice" (get $releases "items")) | ternary (get $releases "items") list) -}}
+{{- $meta := dig "metadata" dict . -}}
+{{- if eq (dig "labels" "apps.cozystack.io/application.kind" "" $meta) "Kafka" -}}
+{{- $app := printf "%v/%v" (get $meta "namespace") (dig "labels" "apps.cozystack.io/application.name" (get $meta "name") $meta) -}}
+{{- $topics := dig "spec" "values" "topics" list . -}}
+{{- range (kindIs "slice" $topics | ternary $topics list) -}}
+{{- if kindIs "map" . -}}
+{{- $config := get . "config" -}}
+{{- $topic := get . "name" -}}
+{{- range $key := list "message.downconversion.enable" "message.format.version" "message.timestamp.difference.max.ms" -}}
+{{- if and (kindIs "map" $config) (hasKey $config $key) -}}
+{{- $removed = append $removed (printf "%s: topic %v sets %s" $app $topic $key) -}}
+{{- end -}}
+{{- end -}}
+{{- $segmentBytes := and (kindIs "map" $config) (get $config "segment.bytes") -}}
+{{- if or (kindIs "float64" $segmentBytes) (kindIs "int64" $segmentBytes) (kindIs "int" $segmentBytes) -}}
+{{- $segmentBytes = printf "%d" (int64 $segmentBytes) -}}
+{{- end -}}
+{{- /*
+  Kafka trims characters up to U+0020 and reads the rest with
+  Integer.parseInt: a sign is allowed and leading zeros are decimal, where
+  int64 would read them as octal. The digits are compared as text, so a
+  string too long for int64 is not misread either.
+*/ -}}
+{{- $integer := `^[\x00-\x20]*(?:\+|(-))?0*([0-9]+)[\x00-\x20]*$` -}}
+{{- if and (kindIs "string" $segmentBytes) (regexMatch $integer $segmentBytes) -}}
+{{- $value := regexReplaceAll $integer $segmentBytes "${1}${2}" -}}
+{{- $min := toString $segmentBytesMin -}}
+{{- if or (hasPrefix "-" $value) (lt (len $value) (len $min)) (and (eq (len $value) (len $min)) (lt $value $min)) -}}
+{{- $removed = append $removed (printf "%s: topic %v sets segment.bytes=%s, below the Kafka 4 minimum of %d" $app $topic $value $segmentBytesMin) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $removed -}}
+{{- fail (printf "Kafka 4 rejects topic configs these Kafka applications still set: %s. Remove the configs Kafka 4 removed and raise segment.bytes to the minimum in the topics' config before upgrading the platform." (join "; " $removed)) -}}
+{{- end -}}
+{{- else if not (has "v1" $served) -}}
+{{- fail (printf "kafkas.kafka.strimzi.io serves neither v1beta2 nor v1 (served: %v); refusing to upgrade the platform without checking Kafka for KRaft" $served) -}}
+{{- end -}}
+{{- end -}}
 {{- end }}

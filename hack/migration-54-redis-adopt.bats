@@ -52,15 +52,16 @@
 # (the only step that touches the network) and run_migration() uses that image,
 # still --network none.
 #
-# cozytest.sh's awk parser recognizes only @test blocks and a bare `}` on its own
-# line, rewriting the latter into `return 0` + `}`; there is no bats
-# `run`/`$status`/`setup`. A helper whose exit status matters must therefore
-# capture it and `return` it by hand before its closing brace, or the injected
-# `return 0` would mask it (see run_migration below). Assertions are direct shell
-# tests that exit non-zero on failure.
+# CI runs this file under Bats through `make bats-unit-tests`. It also remains
+# compatible with the legacy `hack/cozytest.sh` translator, whose awk parser
+# rewrites a bare `}` into `return 0` plus `}`. The tests avoid `run`, `$status`,
+# and setup() for that path. A helper whose status matters captures and returns
+# it before its closing brace so the injected return cannot mask it.
 #
-# Run with: hack/cozytest.sh hack/migration-54-redis-adopt.bats
+# Run with: bats hack/migration-54-redis-adopt.bats
 # -----------------------------------------------------------------------------
+
+load test_helper
 
 FAKEBIN="$PWD/hack/testdata/migration-54-redis"
 MIG_DIR="$PWD/packages/core/platform/images/migrations/migrations"
@@ -105,6 +106,25 @@ run_migration() {
   return "$_run_migration_rc"
 }
 
+# build_test_image bakes the test's packages onto the pinned base. Its status
+# is docker build's, so a failed build fails whoever called it.
+build_test_image() {
+  docker build -q -t "$TESTIMG" - >/dev/null <<DOCKERFILE
+FROM $ALPINE
+RUN apk add --no-cache jq
+DOCKERFILE
+}
+
+# Build the image once per file, before any test runs. Tests in a file run in
+# parallel under `bats -j`, and concurrent uncached builds of one tag replace
+# each other's image, so a sibling's `docker run` could find the tag missing
+# and fall back to a pull. Without docker, prep() reports why.
+setup_file() {
+  docker info >/dev/null 2>&1 || return 0
+  build_test_image
+  return 0
+}
+
 # prep resets env to a clean scenario. Tests set FAKE_* afterwards.
 prep() {
   # Fail here rather than at the first docker run, so the reason is legible.
@@ -114,12 +134,9 @@ prep() {
     echo "busybox ash — the interpreter run-migrations.sh actually gives it." >&2
     return 1
   }
-  # Bake jq onto the pinned base. Cached after the first run, so this is a no-op
-  # on every subsequent test; only the first build touches the network.
-  docker build -q -t "$TESTIMG" - >/dev/null <<DOCKERFILE
-FROM $ALPINE
-RUN apk add --no-cache jq
-DOCKERFILE
+  # setup_file built it already; this only builds when the file runs without
+  # bats' setup_file, one test at a time.
+  docker image inspect "$TESTIMG" >/dev/null 2>&1 || build_test_image
   chmod +x "$FAKEBIN/kubectl"
   WORK=$(mktemp -d)
   export FAKE_CMDLOG="$WORK/cmdlog"

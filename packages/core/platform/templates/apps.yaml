@@ -33,6 +33,14 @@ stringData:
     opensearch-operator:
       manager:
         dnsBase: {{ .Values.networking.clusterDomain | quote }}
+    {{- /*
+      The operator resolves its own MariaDB pods, and the webhook certificate
+      gets its SAN, from CLUSTER_NAME, which the vendored subchart reads from
+      clusterName. Same subchart-key route as above; a package rendered
+      without this Secret falls back to the literal in its values.yaml.
+    */}}
+    mariadb-operator:
+      clusterName: {{ .Values.networking.clusterDomain | quote }}
     _cluster:
       root-host: {{ $rootHost | quote }}
       bundle-name: {{ .Values.bundles.system.variant | quote }}
@@ -138,6 +146,27 @@ stringData:
       {{-   fail "authentication.oidc.realmName must not be master: that realm holds the Keycloak super-admin, so platform clients and end users would share it. Pick any other name, e.g. realmName: \"cozy\"" }}
       {{- end }}
       oidc-realm-name: {{ $realmName | quote }}
+      {{- /* Resolved here so every consumer reads one ready-made value instead
+             of re-deriving keycloak.<root-host>. An explicit value is spliced
+             into URLs and an oauth2-proxy --whitelist-domain flag, so only a
+             bare lowercase DNS name within the RFC 1123 length limits is
+             accepted: a scheme, port or path would yield an issuer that
+             matches nothing. The kind is checked before `default`, which would
+             otherwise launder false or 0 into the derived host. The derived
+             keycloak.<root-host> is not validated, so clusters that never set
+             this key render exactly as before. */}}
+      {{- $keycloakHost := .Values.authentication.oidc.keycloakHost }}
+      {{- if not (or (kindIs "invalid" $keycloakHost) (kindIs "string" $keycloakHost)) }}
+      {{-   fail (printf "authentication.oidc.keycloakHost must be a string (got %s)" (kindOf $keycloakHost)) }}
+      {{- end }}
+      {{- if $keycloakHost }}
+      {{-   if or (gt (len $keycloakHost) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" $keycloakHost)) }}
+      {{-     fail (printf "authentication.oidc.keycloakHost %q is invalid: give a bare lowercase hostname such as auth.example.org, without scheme, port or path, with labels of at most 63 characters and 253 in total" $keycloakHost) }}
+      {{-   end }}
+      {{- else }}
+      {{-   $keycloakHost = printf "keycloak.%s" $rootHost }}
+      {{- end }}
+      keycloak-host: {{ $keycloakHost | quote }}
       {{- /* null keycloakInternalUrl derives the in-cluster Service URL for the
              configured realm; "" is the external-discovery escape hatch and an
              explicit value is passed through, so distinguish null from "" with
@@ -241,6 +270,10 @@ stringData:
       {{- end }}
       gateway-edge-classes: {{ $edgeClasses | join "," | quote }}
       gateway-tenant-classes: {{ $tenantClasses | join "," | quote }}
+      {{- /* GatewayClasses no controller on this cluster serves. The bundled
+             cilium class has none on the cozyplane networking variant, and a
+             tenant Gateway on it would never program. */}}
+      gateway-unserved-classes: {{ ternary "cilium" "" (eq (.Values.bundles.system.networkingVariant | default "kubeovn-cilium") "cozyplane") | quote }}
       {{- /* Whether the root tenant hosts the platform monitoring stack
              (Tenant/root spec.monitoring). cozystack-basics gates the
              cozy-monitoring -> tenant-root vlinsert/vminsert ExternalName
@@ -253,6 +286,35 @@ stringData:
              null/omitted in custom values. Missing key -> the true default,
              matching the chart values.yaml. */}}
       monitoring-enabled: {{ dig "rootEnabled" true (.Values.monitoring | default dict) | quote }}
+      {{- /* Whether the root tenant runs its own ingress-nginx
+             (Tenant/root spec.ingress). `dig`, as for monitoring-enabled
+             above, so an explicit false survives. */}}
+      ingress-enabled: {{ dig "rootEnabled" true (.Values.ingress | default dict) | quote }}
+      seaweedfs-enabled: {{ dig "rootEnabled" true (.Values.seaweedfs | default dict) | quote }}
+      {{- /* The rate each shared-central tracing tenant's collector holds it
+             to. Only written when set: every release in every tenant reads
+             this Secret, and a key appearing would upgrade all of them. */}}
+      {{- /* Helm reads a number from values as a float64, so a whole number
+             is checked as one and written back as int64 digits. Sprig's int64
+             reads a leading zero as octal and returns 0 on a parse error, so a
+             string is converted only once it is plain decimal digits. The
+             ceiling (1 TiB/s) keeps every value exact as a float64 and keeps
+             the collector's per-replica split clear of int64 overflow. */}}
+      {{- $tracingMax := 1099511627776 }}
+      {{- $tracingRaw := dig "tracingCentralTenantBytesPerSecond" 0 (.Values.monitoring | default dict) }}
+      {{- $tracingRate := -1 }}
+      {{- if kindIs "string" $tracingRaw }}
+      {{-   if regexMatch "^(0|[1-9][0-9]{0,12})$" $tracingRaw }}{{ $tracingRate = int64 $tracingRaw }}{{ end }}
+      {{- else if or (kindIs "float64" $tracingRaw) (kindIs "int64" $tracingRaw) (kindIs "int" $tracingRaw) }}
+      {{-   $f := float64 $tracingRaw }}
+      {{-   if eq (floor $f) $f }}{{ $tracingRate = int64 $tracingRaw }}{{ end }}
+      {{- end }}
+      {{- if or (lt (int64 $tracingRate) 0) (gt (int64 $tracingRate) (int64 $tracingMax)) }}
+      {{-   fail (printf "monitoring.tracingCentralTenantBytesPerSecond must be a whole number of bytes per second, at most %d, or 0 for the default; got %v" $tracingMax $tracingRaw) }}
+      {{- end }}
+      {{- if gt (int64 $tracingRate) 0 }}
+      tracing-central-tenant-bytes-per-second: {{ int64 $tracingRate | quote }}
+      {{- end }}
       cluster-domain: {{ .Values.networking.clusterDomain | quote }}
       api-server-endpoint: {{ .Values.publishing.apiServerEndpoint | quote }}
       {{- /* Display-only DNS suffix for the dashboard's Services tab
@@ -265,6 +327,12 @@ stringData:
       cpu-allocation-ratio: {{ .Values.resources.cpuAllocationRatio | quote }}
       memory-allocation-ratio: {{ .Values.resources.memoryAllocationRatio | quote }}
       ephemeral-storage-allocation-ratio: {{ .Values.resources.ephemeralStorageAllocationRatio | quote }}
+      {{- with (.Values.kubernetesEtcd | default dict).storageClassLocal }}
+      etcd-storage-class-local: {{ . | quote }}
+      {{- end }}
+      {{- with (.Values.kubernetesEtcd | default dict).storageClassReplicated }}
+      etcd-storage-class-replicated: {{ . | quote }}
+      {{- end }}
       {{- with .Values.scheduling }}
       scheduling:
         {{- . | toYaml | nindent 8 }}

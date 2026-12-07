@@ -2,6 +2,13 @@
 ## @section Common parameters
 ##
 
+## @enum {string} Version
+## @value v7.4
+## @value v7.3
+
+## @param {Version} version - FoundationDB major.minor version to deploy
+version: v7.3
+
 ## @typedef {struct} ClusterProcessCounts - Process counts for different roles.
 ## @field {int} stateless - Number of stateless processes (-1 for automatic).
 ## @field {int} storage - Number of storage processes (determines cluster size).
@@ -9,11 +16,14 @@
 
 ## @typedef {struct} ClusterFaultDomain - Fault domain configuration.
 ## @field {string} key - Fault domain key.
+## @maxLength 317
+## @pattern ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$
 ## @field {string} valueFrom - Fault domain value source.
+## @maxLength 317
+## @pattern ^[A-Za-z0-9_.$'\[\]/-]*$
 
 ## @typedef {struct} Cluster - Cluster configuration.
 ## @field {ClusterProcessCounts} processCounts - Process counts for different roles.
-## @field {string} version - Version of FoundationDB to use.
 ## @field {string} redundancyMode - Database redundancy mode (single, double, triple, three_datacenter, three_datacenter_fallback).
 ## @field {string} storageEngine - Storage engine (ssd-2, ssd-redwood-v1, ssd-rocksdb-v1, memory).
 ## @field {ClusterFaultDomain} faultDomain - Fault domain configuration.
@@ -25,7 +35,6 @@ cluster:
     storage: 3
     cluster_controller: 1
 
-  version: "7.3.63"
   redundancyMode: "double"
   storageEngine: "ssd-2"
 
@@ -36,6 +45,8 @@ cluster:
 ## @typedef {struct} Storage - Storage configuration.
 ## @field {quantity} size - Size of persistent volumes for each instance.
 ## @field {string} storageClass - Storage class (if not set, uses cluster default).
+## @maxLength 253
+## @pattern ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
 ## @immutable
 ## @x-cozystack-options {source: storageclass}
 
@@ -109,7 +120,10 @@ resourcesPreset: "c1.small"
 
 ## @typedef {struct} BackupS3 - DEPRECATED S3 configuration for backups.
 ## @field {string} bucket - DEPRECATED S3 bucket name.
+## @maxLength 63
+## @pattern ^([a-z0-9][a-z0-9.-]*[a-z0-9])?$
 ## @field {string} endpoint - DEPRECATED S3 endpoint URL.
+## @pattern ^[^\s"'$`\x5c;&|<>(){}]*$
 ## @field {string} region - DEPRECATED S3 region.
 ## @field {BackupS3Credentials} credentials - DEPRECATED S3 credentials.
 
@@ -167,3 +181,9 @@ securityContext:
 
 ## @param {bool} automaticReplacements - Enable automatic pod replacements.
 automaticReplacements: true
+
+## @section Scheduling parameters
+
+## @param {string} schedulingClass - Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.
+## @maxLength 63
+schedulingClass: ""

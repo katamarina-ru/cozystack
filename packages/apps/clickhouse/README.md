@@ -102,7 +102,7 @@ chart-emitted CronJob renders only when `backup.schedule` is non-empty.
 
 [altinity-clickhouse-backup]: https://github.com/Altinity/clickhouse-backup
 
-> `storageClass` is annotated as immutable in the chart schema — see [`docs/storage-immutability.md`](../../../docs/storage-immutability.md) for the contract and which consumers enforce it.
+> `storageClass` is annotated as immutable in the chart schema — see [storageClass immutability](https://cozystack.io/docs/v1/operations/storage-class-immutability/) for the contract and which consumers enforce it.
 
 ## Parameters
 
@@ -123,13 +123,12 @@ chart-emitted CronJob renders only when `backup.schedule` is non-empty.
 
 ### Application-specific parameters
 
-| Name                   | Description                                                   | Type                | Value   |
-| ---------------------- | ------------------------------------------------------------- | ------------------- | ------- |
-| `logStorageSize`       | Size of Persistent Volume for logs.                           | `quantity`          | `2Gi`   |
-| `logTTL`               | TTL (expiration time) for `query_log` and `query_thread_log`. | `int`               | `15`    |
-| `users`                | Users configuration map.                                      | `map[string]object` | `{}`    |
-| `users[name].password` | Password for the user.                                        | `string`            | `""`    |
-| `users[name].readonly` | User is readonly (default: false).                            | `bool`              | `false` |
+| Name                   | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Type                | Value   |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ------- |
+| `logStorageSize`       | Size of Persistent Volume for logs.                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `quantity`          | `2Gi`   |
+| `logTTL`               | TTL (expiration time) for `query_log` and `query_thread_log`.                                                                                                                                                                                                                                                                                                                                                                                                                         | `int`               | `15`    |
+| `users`                | Users configuration map. Passwords are issued through the Cozystack credentials API: a mint on the user's `Credential` (`core.cozystack.io`) returns a new password once and stores only its SHA-256, and a revoke retires the password without issuing one. A user can log in once a password has been minted, after the release has upgraded with it. The names `backup`, `default` and `clickhouse_operator` are reserved for platform accounts. A `password` key here is ignored. | `map[string]object` | `{}`    |
+| `users[name].readonly` | User is readonly (default: false).                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `bool`              | `false` |
 
 
 ### Backup parameters
@@ -169,6 +168,13 @@ chart-emitted CronJob renders only when `backup.schedule` is non-empty.
 | `clickhouseKeeper.size`            | Persistent Volume Claim size available for application data. | `quantity` | `1Gi`      |
 | `clickhouseKeeper.resourcesPreset` | Default sizing preset.                                       | `string`   | `t1.micro` |
 | `clickhouseKeeper.replicas`        | Number of Keeper replicas.                                   | `int`      | `3`        |
+
+
+### Scheduling parameters
+
+| Name              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Type     | Value |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----- |
+| `schedulingClass` | Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant. | `string` | `""`  |
 
 
 ## Parameter examples and reference

@@ -1,4 +1,4 @@
-{{- if and .Values.addons.velero.enabled .Values._namespace.etcd }}
+{{- if .Values.addons.velero.enabled }}
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
@@ -30,7 +30,7 @@ spec:
       retries: -1
   {{- with .Values.addons.velero.valuesOverride }}
   values:
-    {{- toYaml . | nindent 4 }}
+    {{- include "cozy-lib.yaml.toYaml" (list . "addons.velero.valuesOverride") | nindent 4 }}
   {{- end }}
 
   dependsOn:

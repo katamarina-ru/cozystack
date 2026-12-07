@@ -27,6 +27,13 @@ unprotect:
 
 image: image-migrations
 
+GROUP_SNAPSHOT_CRDS_EXPR := select(.spec.group == "groupsnapshot.storage.k8s.io") \
+	| .metadata.annotations."meta.helm.sh/release-name" = "snapshot-controller" \
+	| .metadata.annotations."meta.helm.sh/release-namespace" = "cozy-snapshot-controller" \
+	| .metadata.labels."app.kubernetes.io/managed-by" = "Helm" \
+	| .metadata.labels."helm.toolkit.fluxcd.io/name" = "snapshot-controller" \
+	| .metadata.labels."helm.toolkit.fluxcd.io/namespace" = "cozy-snapshot-controller"
+
 image-migrations:
 	# Vendor the v1alpha2 CRDs into the build context so migration 50 can ensure
 	# they exist before adoption (the etcd-operator-crds HelmRelease only installs
@@ -36,31 +43,25 @@ image-migrations:
 	rm -rf images/migrations/etcd-operator-crds
 	mkdir -p images/migrations/etcd-operator-crds
 	cp ../../system/etcd-operator-crds/templates/*.yaml images/migrations/etcd-operator-crds/
-	docker buildx build images/migrations \
+	# The v1beta2 group snapshot CRDs, rendered from the snapshot-controller
+	# chart with that release's ownership metadata, so migration 62 can create
+	# them before any HelmRelease renders against the cluster.
+	rm -rf images/migrations/snapshot-controller-crds
+	mkdir -p images/migrations/snapshot-controller-crds
+	helm template snapshot-controller ../../system/snapshot-controller \
+		--namespace cozy-snapshot-controller \
+		--show-only charts/snapshot-controller/templates/crds.yaml \
+	| yq --split-exp '"images/migrations/snapshot-controller-crds/" + .metadata.name + ".yaml"' \
+		'$(GROUP_SNAPSHOT_CRDS_EXPR)'
+	# yq exits 0 on empty input, so a failed render would otherwise ship an
+	# image whose migration 62 deletes the old CRDs and cannot recreate them.
+	test "$$(ls images/migrations/snapshot-controller-crds | wc -l)" -eq 3
+	docker buildx build -f images/migrations/Dockerfile ../../.. \
 		$(call image-tags,platform-migrations,v$(COZYSTACK_VERSION)) \
 		$(call cache-args,platform-migrations) \
 		--metadata-file images/migrations.json \
 		$(BUILDX_ARGS)
-	rm -rf images/migrations/etcd-operator-crds
-	# Stamp BOTH consumers of this image. backupstrategy-controller renders it
-	# into the Altinity strategy Pod as a curl+jq runner — a WORKAROUND, not a
-	# design: that Pod needs only curl/jq/sleep/date but gets 349 MB including
-	# kubectl, helm and etcd-migrate, and this image's ENTRYPOINT is the
-	# migration runner itself. It should get a dedicated ~23 MB image owned by
-	# its own package, which would delete this cross-package stamp; see the TODO
-	# in ../../system/backupstrategy-controller/values.yaml.
-	#
-	# Until then the two pins MUST move together. The second copy had no
-	# producer, so it silently froze at v1.4.0-rc.2 while this one advanced, and
-	# a promotion then tried to retag two different digests to the same stable
-	# tag — which the write-once guard in hack/promote-retag.sh turns into a
-	# failed release. hack/image-pin-consistency.bats keeps them in lockstep.
+	rm -rf images/migrations/etcd-operator-crds images/migrations/snapshot-controller-crds
 	IMAGE="$(REGISTRY)/platform-migrations:$(IMAGE_TAG)@$$(yq -e -o json -r '.["containerimage.digest"]' images/migrations.json)" \
 		yq --inplace '.migrations.image = strenv(IMAGE)' values.yaml
-	IMAGE="$(REGISTRY)/platform-migrations:$(IMAGE_TAG)@$$(yq -e -o json -r '.["containerimage.digest"]' images/migrations.json)" \
-		yq --inplace '.backupStrategyController.chBackupClientImage = strenv(IMAGE)' \
-		../../system/backupstrategy-controller/values.yaml
-	IMAGE="$(REGISTRY)/platform-migrations:$(IMAGE_TAG)@$$(yq -e -o json -r '.["containerimage.digest"]' images/migrations.json)" \
-		yq --inplace '.backupStrategyController.rabbitmqBackupClientImage = strenv(IMAGE)' \
-		../../system/backupstrategy-controller/values.yaml
 	rm -f images/migrations.json

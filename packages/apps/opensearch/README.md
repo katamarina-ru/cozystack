@@ -1,6 +1,6 @@
 # Managed OpenSearch Service
 
-> `storageClass` is annotated as immutable in the chart schema — see [`docs/storage-immutability.md`](../../../docs/storage-immutability.md) for the contract and which consumers enforce it.
+> `storageClass` is annotated as immutable in the chart schema — see [storageClass immutability](https://cozystack.io/docs/v1/operations/storage-class-immutability/) for the contract and which consumers enforce it.
 
 ## TLS and client verification
 
@@ -94,14 +94,6 @@ Every release listed with `EXTERNAL` true was annotated for `opensearch-<name>.<
 | `tls.issuer` | Who issues the HTTP server certificate: `operator` uses the CA the opster operator manages itself, `cert-manager` gives the release its own CA, covers the external hostname and publishes a trust anchor the tenant can verify against. Unset follows external: `cert-manager` when it is true, `operator` when it is false. Named for the issuer because TLS is served under both, unlike the similarly-spelled `tls.enabled` in some other charts, which does switch TLS on and off. | `string` | `{}`  |
 
 
-### Image configuration
-
-| Name                | Description                            | Type     | Value |
-| ------------------- | -------------------------------------- | -------- | ----- |
-| `images`            | Container images used by the operator. | `object` | `{}`  |
-| `images.opensearch` | OpenSearch image.                      | `string` | `""`  |
-
-
 ### Node roles configuration
 
 | Name               | Description                   | Type     | Value   |
@@ -133,4 +125,11 @@ Every release listed with `EXTERNAL` true was annotated for `opensearch-<name>.<
 | `dashboards.resources.cpu`    | CPU available to each node.                                                                                                                                                                                                                                                                                                                                 | `quantity` | `""`       |
 | `dashboards.resources.memory` | Memory (RAM) available to each node.                                                                                                                                                                                                                                                                                                                        | `quantity` | `""`       |
 | `dashboards.resourcesPreset`  | Default sizing preset for Dashboards.                                                                                                                                                                                                                                                                                                                       | `string`   | `c1.small` |
+
+
+### Scheduling parameters
+
+| Name              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Type     | Value |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----- |
+| `schedulingClass` | Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant. | `string` | `""`  |
 

@@ -3,7 +3,7 @@
 NATS is an open-source, simple, secure, and high performance messaging system.
 It provides a data layer for cloud native applications, IoT messaging, and microservices architectures.
 
-> `storageClass` is annotated as immutable in the chart schema — see [`docs/storage-immutability.md`](../../../docs/storage-immutability.md) for the contract and which consumers enforce it.
+> `storageClass` is annotated as immutable in the chart schema — see [storageClass immutability](https://cozystack.io/docs/v1/operations/storage-class-immutability/) for the contract and which consumers enforce it.
 
 ## Parameters
 
@@ -24,16 +24,17 @@ It provides a data layer for cloud native applications, IoT messaging, and micro
 
 ### Application-specific parameters
 
-| Name                   | Description                                                   | Type                | Value  |
-| ---------------------- | ------------------------------------------------------------- | ------------------- | ------ |
-| `users`                | Users configuration map.                                      | `map[string]object` | `{}`   |
-| `users[name].password` | Password for the user.                                        | `string`            | `""`   |
-| `jetstream`            | Jetstream configuration.                                      | `object`            | `{}`   |
-| `jetstream.enabled`    | Enable or disable Jetstream for persistent messaging in NATS. | `bool`              | `true` |
-| `jetstream.size`       | Jetstream persistent storage size.                            | `quantity`          | `10Gi` |
-| `config`               | NATS configuration.                                           | `object`            | `{}`   |
-| `config.merge`         | Additional configuration to merge into NATS config.           | `*object`           | `{}`   |
-| `config.resolver`      | Additional resolver configuration to merge into NATS config.  | `*object`           | `{}`   |
+| Name                   | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Type                | Value  |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ------ |
+| `users`                | Users configuration map.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `map[string]object` | `{}`   |
+| `users[name].password` | Password for the user.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `string`            | `""`   |
+| `jetstream`            | Jetstream configuration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `object`            | `{}`   |
+| `jetstream.enabled`    | Enable or disable Jetstream for persistent messaging in NATS.                                                                                                                                                                                                                                                                                                                                                                                                                                       | `bool`              | `true` |
+| `jetstream.size`       | Jetstream persistent storage size.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `quantity`          | `10Gi` |
+| `config`               | NATS configuration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `object`            | `{}`   |
+| `config.merge`         | Additional configuration to merge into NATS config.                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `*object`           | `{}`   |
+| `config.resolver`      | Additional resolver configuration to merge into NATS config.                                                                                                                                                                                                                                                                                                                                                                                                                                        | `*object`           | `{}`   |
+| `schedulingClass`      | Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant. | `string`            | `""`   |
 
 
 ## Parameter examples and reference
@@ -54,7 +55,7 @@ This setting is ignored if the corresponding `resources` value is set.
 
 Presets follow a cloud-style `<series>.<size>` naming convention. Five series cover the full CPU-to-memory ratio range (`t1` 1:0.5, `c1` 1:1, `s1` 1:2, `u1` 1:4, `m1` 1:8) and each series ships eight sizes (`nano` through `4xlarge`). The legacy flat names (`nano`, `micro`, `small`, `medium`, `large`, `xlarge`, `2xlarge`) remain accepted as deprecated aliases and keep their original sizes, which do not follow one series: `nano` through `small` equal the `t1` sizes of the same name, while `medium` equals `c1.small` rather than `c1.medium`.
 
-See [`docs/operations/resource-presets.md`](../../../docs/operations/resource-presets.md) for the full size matrix and the legacy-to-instance-type mapping.
+See [Resource management](https://cozystack.io/docs/v1/guides/resource-management/) for the full size matrix and the legacy-to-instance-type mapping.
 
 ### tls
 

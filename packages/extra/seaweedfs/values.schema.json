@@ -5,7 +5,9 @@
     "host": {
       "description": "The hostname used to access SeaweedFS externally (defaults to 's3' subdomain for the tenant host).",
       "type": "string",
-      "default": ""
+      "default": "",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
     },
     "topology": {
       "description": "The topology of the SeaweedFS cluster.",
@@ -136,7 +138,9 @@
         "storageClass": {
           "description": "StorageClass used to store the data.",
           "type": "string",
-          "default": ""
+          "default": "",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
         }
       }
     },
@@ -237,6 +241,15 @@
             "2xlarge"
           ]
         },
+        "topologySpreadPolicy": {
+          "description": "How strictly the masters are kept one per node. `hard` keeps them apart through a drain, but counts every node, including one the masters cannot run on such as a tainted control plane, so with such a node the masters need as many usable nodes as replicas. `soft` drops the spread constraint and keeps only the preferred anti-affinity, for clusters with fewer usable nodes than masters.",
+          "type": "string",
+          "default": "hard",
+          "enum": [
+            "hard",
+            "soft"
+          ]
+        },
         "volumeSizeLimitMB": {
           "description": "Size in MB at which a volume stops taking writes, and the divisor that sets how many buckets a volume server can serve. Lower it to fit more buckets on the same disk, at the cost of more volume files for the same stored data; on a large volume it is worth raising instead. Changing it on an instance that already holds data costs something either way: lowering it stops writes to every bucket whose volumes all reach the new value until that bucket can grow, and raising it takes the room new buckets grow into, so run the check in docs/operations/seaweedfs-lowering-the-volume-size-limit.md first. Must be between 1 and 30000. A value close to or above `volume.size` leaves each volume server a single slot rather than failing, since the server floors its slot count at one.",
           "type": "integer",
@@ -254,7 +267,9 @@
         "grpcHost": {
           "description": "The hostname used to expose or access the filer service externally.",
           "type": "string",
-          "default": ""
+          "default": "",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
         },
         "grpcPort": {
           "description": "The port used to access the filer service externally.",
@@ -491,7 +506,9 @@
               },
               "storageClass": {
                 "description": "Kubernetes StorageClass for the pool. Defaults to volume.storageClass.",
-                "type": "string"
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
               }
             }
           }
@@ -605,7 +622,9 @@
         "storageClass": {
           "description": "StorageClass used to store the data.",
           "type": "string",
-          "default": ""
+          "default": "",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
         },
         "zones": {
           "description": "A map of zones for MultiZone topology. Each zone can have its own number of replicas and size.",
@@ -616,7 +635,9 @@
             "properties": {
               "dataCenter": {
                 "description": "SeaweedFS data center name for this zone. Defaults to the zone name.",
-                "type": "string"
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
               },
               "nodeSelector": {
                 "description": "YAML nodeSelector for this zone (default: topology.kubernetes.io/zone: \u003czoneName\u003e).",
@@ -739,7 +760,9 @@
                     },
                     "storageClass": {
                       "description": "Kubernetes StorageClass for the pool. Defaults to volume.storageClass.",
-                      "type": "string"
+                      "type": "string",
+                      "maxLength": 253,
+                      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
                     }
                   }
                 }
@@ -763,7 +786,9 @@
               },
               "storageClass": {
                 "description": "StorageClass used to store zone data. Defaults to volume.storageClass.",
-                "type": "string"
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
               }
             }
           }
@@ -868,6 +893,48 @@
           ]
         }
       }
+    },
+    "lifecycle": {
+      "description": "S3 bucket lifecycle configuration.",
+      "type": "object",
+      "default": {},
+      "properties": {
+        "enabled": {
+          "description": "Run the SeaweedFS admin server and a worker that applies bucket lifecycle rules, once a day. When disabled, rules are still accepted and stored, but not applied. Ignored with the Client topology, whose rules are enforced by the instance it connects to. Rules stored before enabling are applied on the first pass, minutes after the switch. While on, in a bucket without versioning enabled, an object overwritten between the daily listing and its expiry delete can be deleted although it is new.",
+          "type": "boolean",
+          "default": false
+        },
+        "storageClass": {
+          "description": "StorageClass of the admin server's 1Gi job-state volume. Empty uses the cluster default; `volume.storageClass` is not used, because in MultiZone it can be local to one zone. Prefer a replicated class: on a node-local one, losing the node stops lifecycle enforcement. Set it before enabling lifecycle: the class is part of the admin StatefulSet's volume claim template, which cannot change, so changing it while lifecycle is on makes every upgrade of the instance fail until it is reverted. To move the volume, disable lifecycle, delete the `admin-data-seaweedfs-admin-0` PVC of the instance, change the class and enable lifecycle again.",
+          "type": "string",
+          "default": "",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        }
+      }
+    },
+    "cosi": {
+      "description": "Bucket provisioning configuration.",
+      "type": "object",
+      "default": {},
+      "properties": {
+        "orphanIdentities": {
+          "description": "What installs and upgrades do with S3 identities left behind by deleted BucketAccesses: `delete` removes them, `report` only lists them in an Event, `auto` reports when `filer.grpcHost` is set (other clusters may use this filer) and removes them otherwise. Set `report` if the filer is reachable from other clusters some other way. Ignored with the Client topology, whose identities live on the filer of the instance it connects to.",
+          "type": "string",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "report",
+            "delete"
+          ]
+        }
+      }
+    },
+    "schedulingClass": {
+      "description": "Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.",
+      "type": "string",
+      "default": "",
+      "maxLength": 63
     }
   }
 }

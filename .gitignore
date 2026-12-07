@@ -11,6 +11,7 @@ _repos
 # root-level binary waiting to happen — each ~80 MB, and nothing else here
 # matched them, leaving `git add .` one keystroke from committing one.
 /api-gate
+/backport-batch
 /backup-controller
 /backupstrategy-controller
 /check-readiness
@@ -18,10 +19,12 @@ _repos
 /cozystack-api
 /cozystack-controller
 /cozystack-operator
+/credentials-migrate
 /flux-plunger
 /flux-shard-operator
 /kubeovn-plunger
 /lineage-controller-webhook
+/observability-proxy
 /securitygroup-controller
 
 # User-specific stuff
@@ -125,6 +128,7 @@ examples/backups/*/.sentinel.env
 examples/backups/*/.backup-name.env
 examples/backups/*/.source-dump.txt
 packages/core/platform/images/migrations/etcd-operator-crds/
+packages/core/platform/images/migrations/snapshot-controller-crds/
 
 # CI scratch: promote-rc.yaml checks the dispatch ref here so release tooling
 # (validator, agent instructions) is current even when the checked-out rc tag
